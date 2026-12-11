@@ -1,0 +1,13 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+*.log
+.env
+.env.*
+application-local.properties
+application-local.yml
+application-secret.*
+*.key
+*.pem
+.DS_Store
+.idea/
+*.iml

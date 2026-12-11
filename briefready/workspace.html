@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BriefReady — Freelancer Workspace</title>
+  <meta name="description" content="BriefReady freelancer workspace for client request intake, project scoping, status tracking and delivery planning." />
+  <link rel="stylesheet" href="./workspace.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile backdrop -->
+    <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
+
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-brand">
+        <a class="brand-wordmark" href="#dashboard">BRIEFREADY</a>
+        <span class="brand-sub">Freelance Workspace</span>
+      </div>
+
+      <div class="sidebar-cta">
+        <button type="button" class="btn-pill full" id="sidebarNewBtn">
+          <span>+ New Request</span>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebarNav">
+        <a class="nav-item active" href="#dashboard" data-route="dashboard">
+          <span class="nav-item-left"><span class="nav-dot"></span><span>Dashboard</span></span>
+        </a>
+        <a class="nav-item" href="#projects" data-route="projects">
+          <span class="nav-item-left"><span class="nav-dot"></span><span>Projects</span></span>
+          <span class="nav-count" id="navCountProjects">0</span>
+        </a>
+        <a class="nav-item" href="#requests" data-route="requests">
+          <span class="nav-item-left"><span class="nav-dot"></span><span>Incoming Requests</span></span>
+          <span class="nav-count" id="navCountRequests">0</span>
+        </a>
+        <a class="nav-item" href="#tasks" data-route="tasks">
+          <span class="nav-item-left"><span class="nav-dot"></span><span>Tasks</span></span>
+        </a>
+        <a class="nav-item" href="#settings" data-route="settings">
+          <span class="nav-item-left"><span class="nav-dot"></span><span>Settings</span></span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a class="back-link" href="./index.html">← Back to BriefReady</a>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Area -->
+    <div class="main-wrap">
+      <!-- Mobile Header -->
+      <header class="mobile-bar">
+        <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Open navigation menu" aria-expanded="false">
+          <span class="mobile-burger" aria-hidden="true"></span>
+          <span>MENU</span>
+        </button>
+        <a class="mobile-logo" href="#dashboard">BRIEFREADY</a>
+        <button type="button" class="btn-pill" id="mobileNewBtn" style="min-height:32px;padding:0 12px;">+ Request</button>
+      </header>
+
+      <!-- Desktop/Contextual Top Bar -->
+      <div class="topbar">
+        <div class="topbar-meta">
+          <span class="dots-lbl" id="topbarKicker">WORKSPACE</span>
+          <h1 class="topbar-title" id="topbarTitle">Dashboard</h1>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="btn-pill" id="topbarNewBtn">+ New Project Request</button>
+        </div>
+      </div>
+
+      <!-- Main View Content -->
+      <main class="view-container">
+        <div class="toast-banner" id="toastBanner" role="status" aria-live="polite">
+          <span class="toast-msg" id="toastMsg"></span>
+          <div class="toast-actions" id="toastActions"></div>
+        </div>
+
+        <div id="viewRoot"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- New Project Request Modal -->
+  <div class="modal-overlay" id="intakeModal" role="dialog" aria-modal="true" aria-labelledby="intakeModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <span class="dots-lbl">PROJECT INTAKE</span>
+          <h2 class="modal-title" id="intakeModalTitle">New Project Request</h2>
+        </div>
+        <button type="button" class="icon-close" id="closeModalBtn" aria-label="Close project request form">✕</button>
+      </div>
+
+      <form id="intakeForm" novalidate>
+        <div class="form-grid">
+          <div class="field">
+            <label class="field-label" for="reqClientName">Client Name <span class="req">*</span></label>
+            <input class="input" id="reqClientName" name="clientName" type="text" placeholder="e.g. Nadia Vance — Meridian Botanicals" required />
+            <span class="field-error" id="errClientName"></span>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="reqTitle">Project Title <span class="req">*</span></label>
+            <input class="input" id="reqTitle" name="title" type="text" placeholder="e.g. Seasonal Storefront Refresh" required />
+            <span class="field-error" id="errTitle"></span>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="reqCategory">Service / Project Category <span class="req">*</span></label>
+            <select class="select" id="reqCategory" name="category" required>
+              <option value="">Select a category…</option>
+            </select>
+            <span class="field-error" id="errCategory"></span>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="reqDeadline">Expected Deadline <span class="field-hint">(optional)</span></label>
+            <input class="input" id="reqDeadline" name="expectedDeadline" type="date" />
+            <span class="field-error" id="errDeadline"></span>
+          </div>
+
+          <div class="field full">
+            <label class="field-label" for="reqOriginal">Original Project Request <span class="req">*</span></label>
+            <span class="field-hint">Paste or enter the client's original request. BriefReady preserves this text verbatim.</span>
+            <textarea class="textarea" id="reqOriginal" name="originalRequest" placeholder="Paste the client's email, message, or rough project inquiry exactly as received…" required></textarea>
+            <span class="field-error" id="errOriginal"></span>
+          </div>
+
+          <div class="field full">
+            <label class="field-label" for="reqContext">Additional Context <span class="field-hint">(optional)</span></label>
+            <textarea class="textarea" id="reqContext" name="additionalContext" style="min-height:84px;" placeholder="Notes on client communication preferences, links, or background context…"></textarea>
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" class="btn-outline" id="cancelModalBtn">Cancel</button>
+          <button type="submit" class="btn-pill">Save Project Request</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/gsap.min.js"></script>
+  <script src="./config.js"></script>
+  <script src="./storage.js"></script>
+  <script src="./workspace.js"></script>
+</body>
+</html>
