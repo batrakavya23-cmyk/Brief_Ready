@@ -1,25 +1,11 @@
 package com.briefready.service;
 
-import com.briefready.config.GeminiConfig;
 import com.briefready.dto.RequirementAnalysisRequest;
 import com.briefready.dto.RequirementAnalysisResponse;
-import com.briefready.exception.GeminiApiException;
-import com.briefready.exception.GeminiConfigurationException;
-import com.briefready.exception.InvalidModelOutputException;
-import com.google.genai.Client;
-import com.google.genai.errors.ApiException;
-import com.google.genai.errors.GenAiIOException;
-import com.google.genai.gaos.models.interactions.CreateModelInteraction;
-import com.google.genai.gaos.models.interactions.CreateModelInteractionResponseFormat;
-import com.google.genai.gaos.models.interactions.GenerationConfig;
-import com.google.genai.gaos.models.interactions.Interaction;
-import com.google.genai.gaos.models.interactions.InteractionsInput;
-import com.google.genai.gaos.models.interactions.ResponseFormat;
-import com.google.genai.gaos.models.operations.CreateInteractionRequestBody;
-import com.google.genai.gaos.models.operations.CreateInteractionResponse;
+import com.google.genai.types.Schema;
+import com.google.genai.types.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -60,121 +46,33 @@ public class GeminiRequirementService {
             - priority: HIGH, MEDIUM, LOW
             """;
 
-    private final GeminiConfig geminiConfig;
+    private final GeminiInteractionClient interactionClient;
     private final EvidenceValidationService validationService;
-    private volatile Client cachedClient;
 
-    public GeminiRequirementService(GeminiConfig geminiConfig, EvidenceValidationService validationService) {
-        this.geminiConfig = geminiConfig;
+    public GeminiRequirementService(GeminiInteractionClient interactionClient,
+                                    EvidenceValidationService validationService) {
+        this.interactionClient = interactionClient;
         this.validationService = validationService;
     }
 
     public RequirementAnalysisResponse analyze(RequirementAnalysisRequest request) {
-        if (!geminiConfig.isConfigured()) {
-            throw new GeminiConfigurationException(
-                    "Gemini API key is not configured. Set the GEMINI_API_KEY environment variable before calling the analysis endpoint."
-            );
-        }
-
-        String model = geminiConfig.getModel();
+        String model = interactionClient.getModel();
+        String apiSurface = interactionClient.getApiSurface();
         String originalRequest = request.getOriginalRequest();
-        log.info("Running requirement analysis via model={} (requestLength={})", model, originalRequest.length());
+        log.info("Running requirement analysis via apiSurface={} model={} (requestLength={})",
+                apiSurface, model, originalRequest.length());
 
-        String rawJson = callGeminiInteractions(model, buildUserPrompt(request));
+        String rawJson = interactionClient.generateStructuredJson(
+                SYSTEM_INSTRUCTION,
+                buildUserPrompt(request),
+                buildResponseSchema(),
+                buildFallbackSchemaMap()
+        );
+
         RequirementAnalysisResponse validated = validationService.parseAndValidate(rawJson, originalRequest);
         validated.setModel(model);
         validated.setAnalyzedAt(Instant.now().toString());
         return validated;
-    }
-
-    private String callGeminiInteractions(String model, String userPrompt) {
-        try {
-            Client client = getOrCreateClient();
-            CreateModelInteraction params = CreateModelInteraction.builder()
-                    .model(model)
-                    .systemInstruction(SYSTEM_INSTRUCTION)
-                    .input(InteractionsInput.of(userPrompt))
-                    .responseMimeType("application/json")
-                    .responseFormat(CreateModelInteractionResponseFormat.of(ResponseFormat.of(buildResponseSchema())))
-                    .generationConfig(GenerationConfig.builder()
-                            .temperature(0.1f)
-                            .build())
-                    .build();
-
-            CreateInteractionResponse response = client.interactions.create(CreateInteractionRequestBody.of(params));
-            Interaction interaction = response.interaction()
-                    .orElseThrow(() -> new InvalidModelOutputException("Gemini did not return an interaction payload."));
-
-            String outputText = interaction.outputText().orElse("");
-            if (outputText.isBlank()) {
-                throw new InvalidModelOutputException("Gemini returned an empty model output.");
-            }
-            return outputText;
-        } catch (InvalidModelOutputException | GeminiConfigurationException | GeminiApiException ex) {
-            throw ex;
-        } catch (ApiException ex) {
-            throw mapApiException(ex);
-        } catch (GenAiIOException ex) {
-            log.warn("Network failure communicating with Gemini API");
-            throw new GeminiApiException(
-                    HttpStatus.BAD_GATEWAY,
-                    "GEMINI_NETWORK_ERROR",
-                    "Failed to connect to the Gemini API. Check network connectivity and try again."
-            );
-        } catch (Exception ex) {
-            log.error("Unexpected failure during Gemini interaction ({})", ex.getClass().getSimpleName());
-            throw new GeminiApiException(
-                    HttpStatus.BAD_GATEWAY,
-                    "GEMINI_CALL_FAILED",
-                    "Unable to complete requirement analysis with Gemini."
-            );
-        }
-    }
-
-    private GeminiApiException mapApiException(ApiException ex) {
-        int code = ex.code();
-        if (code == 401 || code == 403) {
-            return new GeminiApiException(
-                    HttpStatus.BAD_GATEWAY,
-                    "GEMINI_AUTH_ERROR",
-                    "Gemini API authentication failed. Verify that GEMINI_API_KEY is valid."
-            );
-        }
-        if (code == 429) {
-            return new GeminiApiException(
-                    HttpStatus.TOO_MANY_REQUESTS,
-                    "GEMINI_RATE_LIMIT",
-                    "Gemini API rate limit reached. Please wait briefly and try again."
-            );
-        }
-        if (code >= 400 && code < 500) {
-            return new GeminiApiException(
-                    HttpStatus.BAD_GATEWAY,
-                    "GEMINI_BAD_UPSTREAM_REQUEST",
-                    "Gemini rejected the analysis request (HTTP " + code + "). Check model configuration and request parameters."
-            );
-        }
-        return new GeminiApiException(
-                HttpStatus.BAD_GATEWAY,
-                "GEMINI_UPSTREAM_ERROR",
-                "Gemini API returned an upstream server error (HTTP " + code + ")."
-        );
-    }
-
-    private Client getOrCreateClient() {
-        Client client = cachedClient;
-        if (client == null) {
-            synchronized (this) {
-                client = cachedClient;
-                if (client == null) {
-                    client = Client.builder()
-                            .apiKey(geminiConfig.getApiKey())
-                            .build();
-                    cachedClient = client;
-                }
-            }
-        }
-        return client;
     }
 
     private String buildUserPrompt(RequirementAnalysisRequest req) {
@@ -208,7 +106,59 @@ public class GeminiRequirementService {
         return val == null ? "" : val.trim();
     }
 
-    private Map<String, Object> buildResponseSchema() {
+    public Schema buildResponseSchema() {
+        Schema requirementSchema = Schema.builder()
+                .type(Type.Known.OBJECT)
+                .properties(Map.of(
+                        "title", Schema.builder().type(Type.Known.STRING).build(),
+                        "category", Schema.builder()
+                                .type(Type.Known.STRING)
+                                .enum_(List.of(
+                                        "DELIVERABLE", "FEATURE", "DESIGN", "CONTENT", "TECHNICAL",
+                                        "DEADLINE", "BUDGET", "RESPONSIBILITY", "ACCEPTANCE_CRITERIA", "OTHER"
+                                ))
+                                .build(),
+                        "description", Schema.builder().type(Type.Known.STRING).build(),
+                        "status", Schema.builder()
+                                .type(Type.Known.STRING)
+                                .enum_(List.of("CONFIRMED", "UNCLEAR", "MISSING"))
+                                .build(),
+                        "evidenceQuote", Schema.builder().type(Type.Known.STRING).build(),
+                        "explanation", Schema.builder().type(Type.Known.STRING).build()
+                ))
+                .required(List.of("title", "category", "description", "status", "evidenceQuote", "explanation"))
+                .propertyOrdering(List.of("title", "category", "description", "status", "evidenceQuote", "explanation"))
+                .build();
+
+        Schema questionSchema = Schema.builder()
+                .type(Type.Known.OBJECT)
+                .properties(Map.of(
+                        "question", Schema.builder().type(Type.Known.STRING).build(),
+                        "priority", Schema.builder()
+                                .type(Type.Known.STRING)
+                                .enum_(List.of("HIGH", "MEDIUM", "LOW"))
+                                .build(),
+                        "relatedRequirementTitle", Schema.builder().type(Type.Known.STRING).build(),
+                        "reason", Schema.builder().type(Type.Known.STRING).build()
+                ))
+                .required(List.of("question", "priority", "relatedRequirementTitle", "reason"))
+                .propertyOrdering(List.of("question", "priority", "relatedRequirementTitle", "reason"))
+                .build();
+
+        return Schema.builder()
+                .type(Type.Known.OBJECT)
+                .properties(Map.of(
+                        "projectSummary", Schema.builder().type(Type.Known.STRING).build(),
+                        "requirements", Schema.builder().type(Type.Known.ARRAY).items(requirementSchema).build(),
+                        "clarificationQuestions", Schema.builder().type(Type.Known.ARRAY).items(questionSchema).build(),
+                        "analysisNotes", Schema.builder().type(Type.Known.STRING).build()
+                ))
+                .required(List.of("projectSummary", "requirements", "clarificationQuestions", "analysisNotes"))
+                .propertyOrdering(List.of("projectSummary", "requirements", "clarificationQuestions", "analysisNotes"))
+                .build();
+    }
+
+    private Map<String, Object> buildFallbackSchemaMap() {
         Map<String, Object> requirementSchema = Map.of(
                 "type", "object",
                 "properties", Map.of(
@@ -228,8 +178,7 @@ public class GeminiRequirementService {
                         "evidenceQuote", Map.of("type", "string"),
                         "explanation", Map.of("type", "string")
                 ),
-                "required", List.of("title", "category", "description", "status", "evidenceQuote", "explanation"),
-                "additionalProperties", false
+                "required", List.of("title", "category", "description", "status", "evidenceQuote", "explanation")
         );
 
         Map<String, Object> questionSchema = Map.of(
@@ -243,8 +192,7 @@ public class GeminiRequirementService {
                         "relatedRequirementTitle", Map.of("type", "string"),
                         "reason", Map.of("type", "string")
                 ),
-                "required", List.of("question", "priority", "relatedRequirementTitle", "reason"),
-                "additionalProperties", false
+                "required", List.of("question", "priority", "relatedRequirementTitle", "reason")
         );
 
         return Map.of(
@@ -261,8 +209,7 @@ public class GeminiRequirementService {
                         ),
                         "analysisNotes", Map.of("type", "string")
                 ),
-                "required", List.of("projectSummary", "requirements", "clarificationQuestions", "analysisNotes"),
-                "additionalProperties", false
+                "required", List.of("projectSummary", "requirements", "clarificationQuestions", "analysisNotes")
         );
     }
 }

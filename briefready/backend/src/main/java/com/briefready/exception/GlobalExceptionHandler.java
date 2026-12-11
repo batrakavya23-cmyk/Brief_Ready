@@ -47,8 +47,29 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(GeminiApiException.class)
     public ResponseEntity<Map<String, Object>> handleGeminiApi(GeminiApiException ex,
                                                                HttpServletRequest request) {
-        log.warn("Gemini upstream error [{}] status={}", ex.getErrorCode(), ex.getStatus().value());
-        return build(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
+        log.warn("Gemini upstream error [{}] httpStatus={} upstreamHttpStatus={} googleStatus={} apiSurface={} model={} detail={}",
+                ex.getErrorCode(),
+                ex.getStatus().value(),
+                ex.getUpstreamHttpStatus(),
+                ex.getGoogleErrorStatus(),
+                ex.getApiSurface(),
+                ex.getModel(),
+                ex.getMessage());
+
+        Map<String, Object> body = baseBody(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
+        if (ex.getUpstreamHttpStatus() > 0) {
+            body.put("upstreamHttpStatus", ex.getUpstreamHttpStatus());
+        }
+        if (!ex.getGoogleErrorStatus().isEmpty()) {
+            body.put("googleStatus", ex.getGoogleErrorStatus());
+        }
+        if (!ex.getApiSurface().isEmpty()) {
+            body.put("apiSurface", ex.getApiSurface());
+        }
+        if (!ex.getModel().isEmpty()) {
+            body.put("model", ex.getModel());
+        }
+        return ResponseEntity.status(ex.getStatus()).body(body);
     }
 
     @ExceptionHandler(InvalidModelOutputException.class)
@@ -56,6 +77,13 @@ public class GlobalExceptionHandler {
                                                                    HttpServletRequest request) {
         log.warn("Invalid model output rejected: {}", ex.getMessage());
         return build(HttpStatus.BAD_GATEWAY, "INVALID_MODEL_OUTPUT", ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(ScopeApprovalException.class)
+    public ResponseEntity<Map<String, Object>> handleScopeApproval(ScopeApprovalException ex,
+                                                                   HttpServletRequest request) {
+        log.warn("Scope approval precondition failed [{}]: {}", ex.getErrorCode(), ex.getMessage());
+        return build(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
     }
 
     @ExceptionHandler(Exception.class)
@@ -68,12 +96,17 @@ public class GlobalExceptionHandler {
 
     private ResponseEntity<Map<String, Object>> build(HttpStatus status, String code,
                                                       String message, HttpServletRequest request) {
+        return ResponseEntity.status(status).body(baseBody(status, code, message, request));
+    }
+
+    private Map<String, Object> baseBody(HttpStatus status, String code,
+                                         String message, HttpServletRequest request) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("timestamp", Instant.now().toString());
         body.put("status", status.value());
         body.put("error", code);
         body.put("message", message);
         body.put("path", request.getRequestURI());
-        return ResponseEntity.status(status).body(body);
+        return body;
     }
 }

@@ -48,3 +48,4 @@ mvn test
 ## Endpoints
 - `GET /api/health` — Returns backend status, active model name, and whether `GEMINI_API_KEY` is configured (does not call Gemini).
 - `POST /api/ai/requirements/analyze` — Validates request payload, invokes Gemini Interactions API, and verifies all `evidenceQuote` strings against `originalRequest`.
+- `POST /api/ai/task-plan/generate` — Validates that a project scope is `APPROVED` and unmodified since its snapshot, invokes Gemini Interactions API for task decomposition, and validates phases, requirement references, hours, and acyclic dependencies.

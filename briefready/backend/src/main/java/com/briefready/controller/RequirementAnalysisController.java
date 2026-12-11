@@ -35,6 +35,7 @@ public class RequirementAnalysisController {
         body.put("service", "briefready-backend");
         body.put("geminiConfigured", geminiConfig.isConfigured());
         body.put("model", geminiConfig.getModel());
+        body.put("apiSurface", geminiConfig.resolveApiSurface());
         body.put("timestamp", Instant.now().toString());
         return ResponseEntity.ok(body);
     }

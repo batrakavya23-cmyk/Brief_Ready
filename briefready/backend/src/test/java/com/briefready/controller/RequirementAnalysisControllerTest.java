@@ -31,7 +31,8 @@ class RequirementAnalysisControllerTest {
                 .andExpect(header().string("Access-Control-Allow-Origin", "http://127.0.0.1:8765"))
                 .andExpect(jsonPath("$.status").value("UP"))
                 .andExpect(jsonPath("$.geminiConfigured").value(false))
-                .andExpect(jsonPath("$.model").value("gemini-4-hydrogen"));
+                .andExpect(jsonPath("$.model").value("gemini-4-hydrogen"))
+                .andExpect(jsonPath("$.apiSurface").value("GenerateContent"));
     }
 
     @Test
