@@ -1,0 +1,12 @@
+target/
+.mvn/
+.idea/
+*.iml
+*.log
+.env
+.env.*
+application-local.*
+application-secret.*
+*.key
+*.pem
+.DS_Store
