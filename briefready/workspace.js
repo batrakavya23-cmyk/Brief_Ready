@@ -44,6 +44,10 @@
   let generatingSchedule = false;
   let scheduleError = "";
   let settingsBlockedDatesDraft = null;
+  let intakeSessionHasDraft = false;
+  let intakeSessionStartedLogged = false;
+  let analyzingFeedbackProjectId = null;
+  const feedbackErrorByProject = {};
 
   /* =========================================================
      HELPERS
@@ -184,30 +188,95 @@
     });
   }
 
+  function getIntakeFieldCompletionMap() {
+    const val = (id) => Boolean(String(document.getElementById(id)?.value || "").trim());
+    return {
+      clientName: val("reqClientName"),
+      title: val("reqTitle"),
+      category: val("reqCategory"),
+      expectedDeadline: val("reqDeadline"),
+      originalRequest: val("reqOriginal"),
+      additionalContext: val("reqContext")
+    };
+  }
+
+  function hasAnyIntakeDraftValue() {
+    const m = getIntakeFieldCompletionMap();
+    return Object.values(m).some(Boolean);
+  }
+
+  function syncIntakeConsentControl() {
+    const cb = document.getElementById("intakeAnalyticsConsent");
+    if (cb) {
+      cb.checked = Boolean(Store.getSettings().intakeAnalyticsConsent);
+    }
+  }
+
   function openIntakeModal() {
     clearFormErrors();
+    syncIntakeConsentControl();
     intakeModal.classList.add("open");
     closeMobileNav();
+
+    if (intakeSessionHasDraft) {
+      Store.recordIntakeEvent("resumed");
+    } else {
+      const res = Store.recordIntakeEvent("started");
+      intakeSessionStartedLogged = Boolean(res?.recorded);
+    }
+
     setTimeout(() => document.getElementById("reqClientName").focus(), 40);
   }
 
-  function closeIntakeModal() {
+  function closeIntakeModal(submitted = false) {
+    if (!submitted && intakeModal.classList.contains("open")) {
+      const fields = getIntakeFieldCompletionMap();
+      intakeSessionHasDraft = Object.values(fields).some(Boolean);
+      Store.recordIntakeEvent("abandoned", { fields });
+      if (parseRoute().name === "dashboard") {
+        renderDashboard();
+      }
+    }
     intakeModal.classList.remove("open");
   }
 
   document.getElementById("sidebarNewBtn").addEventListener("click", openIntakeModal);
   document.getElementById("topbarNewBtn").addEventListener("click", openIntakeModal);
   document.getElementById("mobileNewBtn").addEventListener("click", openIntakeModal);
-  document.getElementById("closeModalBtn").addEventListener("click", closeIntakeModal);
-  document.getElementById("cancelModalBtn").addEventListener("click", closeIntakeModal);
+  document.getElementById("closeModalBtn").addEventListener("click", () => closeIntakeModal(false));
+  document.getElementById("cancelModalBtn").addEventListener("click", () => closeIntakeModal(false));
+
+  const intakeConsentCheckbox = document.getElementById("intakeAnalyticsConsent");
+  if (intakeConsentCheckbox) {
+    intakeConsentCheckbox.addEventListener("change", () => {
+      Store.setIntakeAnalyticsConsent(intakeConsentCheckbox.checked);
+      if (intakeConsentCheckbox.checked && intakeModal.classList.contains("open") && !intakeSessionStartedLogged) {
+        const res = Store.recordIntakeEvent("started");
+        intakeSessionStartedLogged = Boolean(res?.recorded);
+      }
+      const routeName = parseRoute().name;
+      if (routeName === "dashboard" || routeName === "settings") {
+        renderCurrentRoute();
+      }
+    });
+  }
+
+  ["reqClientName", "reqTitle", "reqCategory", "reqDeadline", "reqOriginal", "reqContext"].forEach((fid) => {
+    const el = document.getElementById(fid);
+    if (!el) return;
+    const evt = fid === "reqCategory" || fid === "reqDeadline" ? "change" : "input";
+    el.addEventListener(evt, () => {
+      intakeSessionHasDraft = hasAnyIntakeDraftValue();
+    });
+  });
 
   intakeModal.addEventListener("click", (e) => {
-    if (e.target === intakeModal) closeIntakeModal();
+    if (e.target === intakeModal) closeIntakeModal(false);
   });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && intakeModal.classList.contains("open")) {
-      closeIntakeModal();
+      closeIntakeModal(false);
     }
   });
 
@@ -250,6 +319,7 @@
       return;
     }
 
+    const fieldCompletionSnapshot = getIntakeFieldCompletionMap();
     const created = Store.createProject({
       clientName: clientInput.value,
       title: titleInput.value,
@@ -259,8 +329,15 @@
       additionalContext: contextInput.value
     });
 
+    Store.recordIntakeEvent("submitted", {
+      category: catInput.value,
+      fields: fieldCompletionSnapshot
+    });
+    intakeSessionHasDraft = false;
+    intakeSessionStartedLogged = false;
     intakeForm.reset();
-    closeIntakeModal();
+    syncIntakeConsentControl();
+    closeIntakeModal(true);
     syncSidebarCounts();
     renderCurrentRoute();
     showToast(`Request "${created.title}" saved (${created.id}) with status "Request Received".`, {
@@ -529,6 +606,137 @@
     `;
   }
 
+  function renderDashboardInsightsGrid() {
+    const fbSummary = Store.getFeedbackGrowthSummary();
+    const behaviour = Store.getIntakeBehaviourInsights();
+    const a = behaviour.analytics;
+    const prefs = behaviour.preferences;
+
+    return `
+      <div class="dash-grid" style="margin-top:20px;">
+        <section class="panel" aria-label="Feedback and marketing growth">
+          <div class="panel-head">
+            <h2 class="panel-title">Feedback &amp; Growth</h2>
+            <a class="panel-link" href="#projects">Completed (${fbSummary.completedCount})</a>
+          </div>
+          <div class="meta-list">
+            <div class="meta-item">
+              <span class="meta-k">Feedback &amp; Rating</span>
+              <span class="meta-v">${
+                fbSummary.feedbackCount
+                  ? `${fbSummary.feedbackCount} response(s) • Avg ${fbSummary.averageRating} / 5★`
+                  : "No client feedback recorded on completed projects yet."
+              }</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">Marketing Content Review</span>
+              <span class="meta-v">${
+                fbSummary.totalAssets
+                  ? `${fbSummary.reviewedAssets}/${fbSummary.totalAssets} AI drafts reviewed • ${fbSummary.readyTestimonials} public testimonial(s) consented`
+                  : "Analyse feedback inside a Completed project brief to draft LinkedIn, social, portfolio &amp; case study copy."
+              }</span>
+            </div>
+          </div>
+          ${
+            fbSummary.topImprovements.length
+              ? `
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <span class="dots-lbl">TOP PROCESS IMPROVEMENTS</span>
+              ${fbSummary.topImprovements
+                .map(
+                  (imp) => `
+                <a class="req-card" href="#project/${encodeURIComponent(imp.projectId)}" style="text-decoration:none;">
+                  <div class="row-top">
+                    <span class="req-title">${escapeHtml(imp.title)}</span>
+                    <span class="priority-pill ${imp.priority === "HIGH" ? "p-high" : imp.priority === "LOW" ? "p-low" : "p-medium"}">${escapeHtml(imp.priority)}</span>
+                  </div>
+                  <p class="req-desc">${escapeHtml(imp.action)}</p>
+                  <span class="row-id">${escapeHtml(imp.projectTitle)}</span>
+                </a>
+              `
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
+        </section>
+
+        <section class="panel" aria-label="Client behaviour and preference intelligence">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Client Behaviour &amp; Preferences</h2>
+            </div>
+            <span class="scope-status-pill ${behaviour.consentEnabled ? "sc-approved" : "sc-pending"}">${
+              behaviour.consentEnabled ? "CONSENT ACTIVE" : "OPTED OUT"
+            }</span>
+          </div>
+          <p style="font-size:13px;color:var(--cream-muted);line-height:1.5;">
+            ${
+              behaviour.consentEnabled
+                ? "Privacy-safe analytics active: tracks aggregate step completion, skipped fields, drop-offs, and resumptions only (no names or text logged)."
+                : "Intake behaviour analytics is currently disabled. Clients or workspace admins can opt in inside Settings or the New Request form."
+            }
+          </p>
+          <div class="meta-list">
+            <div class="meta-item">
+              <span class="meta-k">Intake Funnel</span>
+              <span class="meta-v">${a.startedCount} started • ${a.submittedCount} submitted • ${a.resumedCount} resumed • ${a.abandonedCount} abandoned</span>
+              ${
+                behaviour.totalSessions > 0
+                  ? `
+                <div class="progress-wrap" style="margin-top:6px;">
+                  <div class="progress-meta">
+                    <span>Submission Rate (${behaviour.completionRate}%)</span>
+                    <strong>${behaviour.abandonmentRate}% drop-off</strong>
+                  </div>
+                  <div class="progress-bar">
+                    <div class="progress-fill" style="width:${behaviour.completionRate}%"></div>
+                  </div>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">Explicit Service Preferences</span>
+              <span class="meta-v">${
+                prefs.projectCount
+                  ? `${prefs.topCategories
+                      .slice(0, 3)
+                      .map((c) => `${c.category} (${c.count})`)
+                      .join(" • ")} — ${prefs.explicitDeadlineRate}% specify deadline, ${prefs.additionalContextRate}% add context`
+                  : "Log or load projects to observe explicit category and timeline patterns."
+              }</span>
+            </div>
+          </div>
+          ${
+            behaviour.frictionSuggestions.length
+              ? `
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <span class="dots-lbl">DETECTED FORM FRICTION &amp; SUGGESTIONS</span>
+              ${behaviour.frictionSuggestions
+                .map(
+                  (f) => `
+                <div class="scope-warning" role="status">
+                  <strong>${escapeHtml(f.title)}</strong>
+                  <span>${escapeHtml(f.detail)}</span>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
+          <div>
+            <a class="panel-link" href="#settings">Manage Privacy &amp; Analytics Consent →</a>
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
   function renderDashboard() {
     topbarKicker.textContent = "OVERVIEW";
     topbarTitle.textContent = "Freelancer Dashboard";
@@ -565,6 +773,9 @@
     `;
 
     if (allProjects.length === 0) {
+      const behaviour = Store.getIntakeBehaviourInsights();
+      const showBehaviourOnEmpty =
+        behaviour.consentEnabled || behaviour.analytics.startedCount > 0 || behaviour.analytics.abandonedCount > 0;
       viewRoot.innerHTML = `
         ${kpiHtml}
         <section class="stage-card" aria-label="Empty workspace guide">
@@ -580,6 +791,7 @@
             <button type="button" class="btn-outline" id="emptyDemoBtn">Load Demo Projects</button>
           </div>
         </section>
+        ${showBehaviourOnEmpty ? renderDashboardInsightsGrid() : ""}
       `;
 
       document.getElementById("emptyCreateBtn").addEventListener("click", openIntakeModal);
@@ -620,6 +832,7 @@
           </div>
         </section>
       </div>
+      ${renderDashboardInsightsGrid()}
     `;
     animateViewEntrance();
   }
@@ -896,6 +1109,10 @@
           <section class="panel" id="taskPlanPanel" aria-label="Task decomposition and execution plan">
             ${renderTaskPlanPanelInner(project)}
           </section>
+
+          <section class="panel" id="feedbackMarketingPanel" aria-label="Client feedback and marketing intelligence">
+            ${renderFeedbackMarketingPanelInner(project)}
+          </section>
         </div>
 
         <aside style="display:flex;flex-direction:column;gap:18px;">
@@ -1033,6 +1250,7 @@
     wireScopingActions(project.id);
     wireScopeReviewActions(project.id);
     wireTaskPlanActions(project.id);
+    wireFeedbackMarketingActions(project.id);
     animateViewEntrance();
   }
 
@@ -2159,6 +2377,389 @@
     }
   }
 
+  /* =========================================================
+     LAYER 4 — CLIENT FEEDBACK & MARKETING INTELLIGENCE
+     ========================================================= */
+  function renderFeedbackMarketingPanelInner(project) {
+    const isCompleted = project.status === "Completed";
+    const fb = project.feedbackRecord || null;
+    const analysis = project.feedbackAnalysis || null;
+    const review = project.marketingReview || null;
+    const isAnalyzing = analyzingFeedbackProjectId === project.id;
+    const errMsg = feedbackErrorByProject[project.id] || "";
+
+    let actionBtnHtml = "";
+    if (isCompleted && fb && fb.feedbackText) {
+      if (isAnalyzing) {
+        actionBtnHtml = '<button type="button" class="btn-pill" disabled>Analysing Feedback…</button>';
+      } else if (analysis) {
+        actionBtnHtml = '<button type="button" class="btn-outline" id="reanalyzeFeedbackBtn">Re-analyse Feedback</button>';
+      } else {
+        actionBtnHtml = '<button type="button" class="btn-pill" id="analyzeFeedbackBtn">Analyse Feedback</button>';
+      }
+    }
+
+    if (!isCompleted) {
+      return `
+        <div class="panel-head">
+          <h3 class="panel-title" style="font-size:20px;">Client Feedback &amp; Marketing Intelligence</h3>
+        </div>
+        <p style="color:var(--cream-muted);font-size:14px;line-height:1.6;">
+          Feedback collection and AI marketing draft generation unlock once this project reaches <strong>Completed</strong> status. Update Project Status to record client ratings, written feedback, and testimonial consent.
+        </p>
+      `;
+    }
+
+    const currentRating = fb?.rating || 5;
+    const currentText = fb?.feedbackText || "";
+    const hasPublicConsent = Boolean(fb?.publicTestimonialConsent);
+
+    let bodyHtml = `
+      <form id="clientFeedbackForm" class="scope-edit-form" style="margin-bottom:4px;">
+        <div class="form-grid">
+          <div class="field">
+            <label class="field-label" for="fbRatingSelect">Client Rating (1–5) <span class="req">*</span></label>
+            <select class="select" id="fbRatingSelect" name="rating">
+              ${[5, 4, 3, 2, 1]
+                .map(
+                  (r) => `<option value="${r}" ${currentRating === r ? "selected" : ""}>${r} / 5 ${"★".repeat(r)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field">
+            <span class="field-label">Public Testimonial Permission</span>
+            <label class="ack-check" for="fbPublicConsent" style="margin-top:6px;">
+              <input type="checkbox" id="fbPublicConsent" ${hasPublicConsent ? "checked" : ""} />
+              <span>Client gave explicit consent to publish testimonials publicly</span>
+            </label>
+          </div>
+          <div class="field full">
+            <label class="field-label" for="fbFeedbackText">Client Written Feedback <span class="req">*</span></label>
+            <textarea class="textarea" id="fbFeedbackText" name="feedbackText" style="min-height:90px;" placeholder="Paste or record the client's post-delivery review verbatim…" required>${escapeHtml(currentText)}</textarea>
+          </div>
+        </div>
+        <div class="scope-actions-row">
+          <button type="submit" class="btn-pill btn-xs">${fb ? "Update Saved Feedback" : "Save Client Feedback"}</button>
+          ${fb ? `<span class="row-id">Last saved ${escapeHtml(formatDateTime(fb.updatedAt))}</span>` : ""}
+        </div>
+      </form>
+    `;
+
+    if (isAnalyzing) {
+      bodyHtml += `
+        <div class="analysis-loading" role="status" aria-live="polite">
+          <span class="analysis-spinner" aria-hidden="true"></span>
+          <div>
+            <div style="font-weight:600;color:var(--cream);">Analysing client feedback with Gemini…</div>
+            <div style="font-size:13px;color:var(--cream-muted);">Extracting themes, workflow improvements, and grounded marketing drafts.</div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (errMsg) {
+      bodyHtml += `
+        <div class="analysis-error" role="alert">
+          <strong>Feedback Intelligence Error</strong>
+          <span>${escapeHtml(errMsg)}</span>
+        </div>
+      `;
+    }
+
+    if (analysis) {
+      const themes = Array.isArray(analysis.themes) ? analysis.themes : [];
+      const suggestions = Array.isArray(analysis.improvementSuggestions) ? analysis.improvementSuggestions : [];
+      const drafts = review?.drafts || analysis.marketingDrafts || {};
+      const reviewedMap = review?.reviewed || {};
+
+      const assetDefs = [
+        { key: "linkedin", field: "linkedinPost", label: "LinkedIn Post", hint: "Reflection & value story grounded in approved deliverables" },
+        { key: "social", field: "socialCaption", label: "Social Caption", hint: "Short-form announcement copy" },
+        { key: "portfolio", field: "portfolioDescription", label: "Portfolio Description", hint: "Case summary for your freelancer portfolio" },
+        { key: "caseStudy", field: "caseStudySummary", label: "Case Study Summary", hint: "Challenge → Solution → Outcome grounded in scope" },
+        { key: "testimonial", field: "testimonialQuote", label: "Client Testimonial", hint: "Requires BOTH explicit client public consent AND freelancer review", isTestimonial: true }
+      ];
+
+      bodyHtml += `
+        <div class="analysis-meta-row">
+          <span>Model: ${escapeHtml(analysis.model || "gemini-4-hydrogen")}</span>
+          <span>Analysed ${escapeHtml(formatDateTime(analysis.analyzedAt))}</span>
+          <span>Rating: ${escapeHtml(analysis.rating)} / 5★</span>
+          <span>AI-generated drafts — review before publishing</span>
+        </div>
+
+        <div class="analysis-summary-box">${escapeHtml(analysis.feedbackSummary)}</div>
+
+        <div>
+          <span class="dots-lbl" style="display:flex;margin-bottom:10px;">RECURRING FEEDBACK THEMES (${themes.length})</span>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${themes
+              .map((t) => {
+                const stCls =
+                  t.sentiment === "POSITIVE"
+                    ? "st-confirmed"
+                    : t.sentiment === "NEGATIVE"
+                    ? "st-missing"
+                    : "st-unclear";
+                return `
+                  <article class="req-card ${stCls}">
+                    <div class="req-card-top">
+                      <div>
+                        <h4 class="req-title">${escapeHtml(t.theme)}</h4>
+                      </div>
+                      <div class="task-meta-pills">
+                        <span class="status-pill">${escapeHtml(t.sentiment)}</span>
+                        <span class="evidence-badge ${t.evidenceVerified ? "verified" : "unverified"}">${
+                          t.evidenceVerified ? "Evidence Verified" : "Unverified Quote"
+                        }</span>
+                      </div>
+                    </div>
+                    <p class="req-desc">${escapeHtml(t.summary)}</p>
+                    ${
+                      t.evidenceQuote
+                        ? `<div class="evidence-box">
+                            <span class="evidence-lbl">Verbatim Client Feedback Quote</span>
+                            <blockquote class="evidence-quote">“${escapeHtml(t.evidenceQuote)}”</blockquote>
+                          </div>`
+                        : ""
+                    }
+                  </article>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+
+        <div>
+          <span class="dots-lbl" style="display:flex;margin-bottom:10px;">ACTIONABLE IMPROVEMENT SUGGESTIONS (${suggestions.length})</span>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${suggestions
+              .map(
+                (s) => `
+              <article class="question-card">
+                <div class="req-card-top">
+                  <span class="req-title">${escapeHtml(s.title)}</span>
+                  <span class="priority-pill ${s.priority === "HIGH" ? "p-high" : s.priority === "LOW" ? "p-low" : "p-medium"}">${escapeHtml(s.priority)}</span>
+                </div>
+                <p class="question-reason">${escapeHtml(s.action)}</p>
+                ${s.relatedTheme ? `<span class="question-related">Related theme: ${escapeHtml(s.relatedTheme)}</span>` : ""}
+              </article>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div>
+          <span class="dots-lbl" style="display:flex;margin-bottom:10px;">EDITABLE MARKETING CONTENT DRAFTS (FREELANCER REVIEW REQUIRED)</span>
+          ${
+            hasPublicConsent
+              ? `<div class="snapshot-banner" style="margin-bottom:12px;">
+                  <strong>Client Public Testimonial Consent Recorded</strong>
+                  <span>You may review, edit, and approve the testimonial draft for public use.</span>
+                </div>`
+              : `<div class="scope-warning danger" role="alert" style="margin-bottom:12px;">
+                  <strong>Public Testimonial Consent Missing</strong>
+                  <span>Client consent to share testimonials publicly has NOT been granted. Testimonial publishing remains locked until you record explicit client consent above.</span>
+                </div>`
+          }
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${assetDefs
+              .map((asset) => {
+                const isReviewed = Boolean(reviewedMap[asset.key]);
+                const val = drafts[asset.field] || "";
+                const blockedByConsent = Boolean(asset.isTestimonial && !hasPublicConsent);
+                const readyToPublish = isReviewed && !blockedByConsent;
+                return `
+                  <article class="req-card" data-draft-card="${asset.key}">
+                    <div class="req-card-top">
+                      <div>
+                        <span class="source-tag">AI Suggestion (Editable)</span>
+                        <h4 class="req-title" style="margin-top:4px;">${escapeHtml(asset.label)}</h4>
+                        <span style="font-size:12px;color:var(--cream-faint);">${escapeHtml(asset.hint)}</span>
+                      </div>
+                      <span class="task-status-pill ${
+                        blockedByConsent ? "ts-blocked" : readyToPublish ? "ts-completed" : "ts-in-progress"
+                      }">${blockedByConsent ? "CONSENT REQUIRED" : readyToPublish ? "REVIEWED & READY" : "NEEDS REVIEW"}</span>
+                    </div>
+                    <textarea class="textarea" data-draft-textarea="${asset.key}" style="min-height:84px;">${escapeHtml(val)}</textarea>
+                    <div class="scope-actions-row">
+                      <button type="button" class="btn-outline btn-xs" data-save-draft="${asset.key}">Save Draft Edit</button>
+                      <button type="button" class="${readyToPublish ? "btn-outline" : "btn-pill"} btn-xs" data-toggle-draft-review="${asset.key}" ${blockedByConsent ? 'disabled title="Explicit client consent is required first"' : ""}>${
+                        isReviewed ? "Mark Needs Review" : "Approve after Review"
+                      }</button>
+                      <button type="button" class="btn-outline btn-xs" data-copy-draft="${asset.key}" ${!readyToPublish ? 'disabled title="Complete review (and client consent for testimonials) before copying for publishing"' : ""}>Copy Approved Copy</button>
+                    </div>
+                  </article>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="panel-head">
+        <h3 class="panel-title" style="font-size:20px;">Client Feedback &amp; Marketing Intelligence</h3>
+        <div class="analysis-head-actions">${actionBtnHtml}</div>
+      </div>
+      ${bodyHtml}
+    `;
+  }
+
+  function refreshFeedbackPanelIfViewing(projectId) {
+    const route = parseRoute();
+    if (route.name !== "detail" || route.id !== projectId) return;
+    const latest = Store.getProject(projectId);
+    if (!latest) return;
+
+    const panel = document.getElementById("feedbackMarketingPanel");
+    if (panel) {
+      panel.innerHTML = renderFeedbackMarketingPanelInner(latest);
+      wireFeedbackMarketingActions(projectId);
+    }
+  }
+
+  function wireFeedbackMarketingActions(projectId) {
+    const panel = document.getElementById("feedbackMarketingPanel");
+    if (!panel) return;
+
+    const fbForm = document.getElementById("clientFeedbackForm");
+    if (fbForm) {
+      fbForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        try {
+          const rating = Number(document.getElementById("fbRatingSelect")?.value || 5);
+          const feedbackText = String(document.getElementById("fbFeedbackText")?.value || "");
+          const publicTestimonialConsent = Boolean(document.getElementById("fbPublicConsent")?.checked);
+          Store.saveClientFeedback(projectId, { rating, feedbackText, publicTestimonialConsent });
+          delete feedbackErrorByProject[projectId];
+          refreshFeedbackPanelIfViewing(projectId);
+          showToast("Client feedback and consent preferences saved.");
+        } catch (err) {
+          showToast(err?.message || "Unable to save feedback.", { error: true });
+        }
+      });
+    }
+
+    const analyzeBtn = document.getElementById("analyzeFeedbackBtn");
+    const reanalyzeBtn = document.getElementById("reanalyzeFeedbackBtn");
+    const triggerAnalyze = () => {
+      const latest = Store.getProject(projectId);
+      if (latest) requestFeedbackAnalysis(latest);
+    };
+    if (analyzeBtn) analyzeBtn.addEventListener("click", triggerAnalyze);
+    if (reanalyzeBtn) reanalyzeBtn.addEventListener("click", triggerAnalyze);
+
+    panel.querySelectorAll("[data-save-draft]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.saveDraft;
+        const ta = panel.querySelector(`[data-draft-textarea="${key}"]`);
+        try {
+          Store.updateMarketingDraft(projectId, key, { text: ta?.value || "" });
+          refreshFeedbackPanelIfViewing(projectId);
+          showToast("Marketing draft saved. Mark reviewed when ready.");
+        } catch (err) {
+          showToast(err?.message || "Unable to save marketing draft.", { error: true });
+        }
+      });
+    });
+
+    panel.querySelectorAll("[data-toggle-draft-review]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.toggleDraftReview;
+        const latest = Store.getProject(projectId);
+        const currentlyReviewed = Boolean(latest?.marketingReview?.reviewed?.[key]);
+        const ta = panel.querySelector(`[data-draft-textarea="${key}"]`);
+        try {
+          Store.updateMarketingDraft(projectId, key, {
+            text: ta?.value || "",
+            reviewed: !currentlyReviewed
+          });
+          refreshFeedbackPanelIfViewing(projectId);
+          showToast(!currentlyReviewed ? "Draft marked reviewed and ready." : "Draft moved back to Needs Review.");
+        } catch (err) {
+          showToast(err?.message || "Unable to update review state.", { error: true });
+        }
+      });
+    });
+
+    panel.querySelectorAll("[data-copy-draft]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.copyDraft;
+        const ta = panel.querySelector(`[data-draft-textarea="${key}"]`);
+        const text = String(ta?.value || "").trim();
+        if (!text) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            showToast("Reviewed marketing draft copied to clipboard.");
+          } else {
+            showToast("Draft is ready inside the editor box for manual copying.");
+          }
+        } catch {
+          showToast("Draft is ready inside the editor box for manual copying.");
+        }
+      });
+    });
+  }
+
+  async function requestFeedbackAnalysis(project) {
+    if (!project || analyzingFeedbackProjectId === project.id) return;
+    const fb = project.feedbackRecord;
+    if (!fb || !fb.feedbackText) {
+      feedbackErrorByProject[project.id] = "Save client feedback before running AI feedback intelligence.";
+      refreshFeedbackPanelIfViewing(project.id);
+      return;
+    }
+
+    analyzingFeedbackProjectId = project.id;
+    delete feedbackErrorByProject[project.id];
+    refreshFeedbackPanelIfViewing(project.id);
+
+    try {
+      const approvedSnap = project.scopeReview?.approvedSnapshot;
+      const response = await fetch(`${API_BASE_URL}/api/ai/feedback/analyze`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({
+          projectId: project.id,
+          projectTitle: project.title,
+          serviceCategory: project.category,
+          projectStatus: project.status,
+          rating: fb.rating,
+          feedbackText: fb.feedbackText,
+          clientPublicConsent: Boolean(fb.publicTestimonialConsent),
+          approvedScopeSummary: project.analysis?.projectSummary || "",
+          approvedRequirements: Array.isArray(approvedSnap?.requirements) ? approvedSnap.requirements : []
+        })
+      });
+
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(payload?.message || `Feedback analysis failed with HTTP ${response.status}.`);
+      }
+
+      Store.saveFeedbackIntelligence(project.id, payload);
+      analyzingFeedbackProjectId = null;
+      refreshFeedbackPanelIfViewing(project.id);
+      showToast(`Feedback themes and marketing drafts generated for "${project.title}".`);
+    } catch (err) {
+      analyzingFeedbackProjectId = null;
+      const isNetworkErr =
+        err instanceof TypeError || /Failed to fetch|NetworkError/i.test(err?.message || "");
+      feedbackErrorByProject[project.id] = isNetworkErr
+        ? `Could not reach the BriefReady backend at ${API_BASE_URL || "the configured API origin"}. Ensure the Spring Boot server is running on port 8080.`
+        : err?.message || "Unable to analyse client feedback.";
+      refreshFeedbackPanelIfViewing(project.id);
+    }
+  }
+
   function renderTasks() {
     topbarKicker.textContent = "EXECUTION";
     topbarTitle.textContent = "Tasks";
@@ -2943,9 +3544,16 @@
           <p style="color:var(--cream-muted);font-size:14px;">
             Projects and non-sensitive workspace preferences are persisted in browser <code>localStorage</code> via <code>BriefReadyStore</code> (<code>storage.js</code>), structured for direct replacement by Spring Boot REST endpoints in later milestones.
           </p>
+          <div class="field" style="margin-top:4px;">
+            <label class="ack-check" for="settingsAnalyticsConsent">
+              <input type="checkbox" id="settingsAnalyticsConsent" ${settings.intakeAnalyticsConsent ? "checked" : ""} />
+              <span>Enable privacy-safe client intake behaviour analytics (tracks step completion, skipped fields &amp; form drop-offs only — zero personal names or request text).</span>
+            </label>
+          </div>
           <div class="slat-rule"></div>
           <div style="display:flex;flex-wrap:wrap;gap:12px;">
             <button type="button" class="btn-outline" id="settingsDemoBtn">Load Demo Projects</button>
+            <button type="button" class="btn-outline" id="resetAnalyticsBtn">Reset Intake Analytics</button>
             ${
               pendingClearConfirm
                 ? `
@@ -3045,6 +3653,27 @@
       syncSidebarCounts();
       showToast("4 sample freelance projects loaded.");
     });
+
+    const settingsAnalyticsCb = document.getElementById("settingsAnalyticsConsent");
+    if (settingsAnalyticsCb) {
+      settingsAnalyticsCb.addEventListener("change", () => {
+        Store.setIntakeAnalyticsConsent(settingsAnalyticsCb.checked);
+        syncIntakeConsentControl();
+        showToast(
+          settingsAnalyticsCb.checked
+            ? "Privacy-safe intake behaviour analytics enabled."
+            : "Intake behaviour analytics disabled."
+        );
+      });
+    }
+
+    const resetAnalyticsBtn = document.getElementById("resetAnalyticsBtn");
+    if (resetAnalyticsBtn) {
+      resetAnalyticsBtn.addEventListener("click", () => {
+        Store.resetIntakeAnalytics();
+        showToast("Aggregate intake analytics counters reset.");
+      });
+    }
 
     const askClear = document.getElementById("askClearBtn");
     if (askClear) {

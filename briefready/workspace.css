@@ -2033,6 +2033,14 @@ button {
   .modal-card {
     padding: 20px 16px;
   }
+
+  .analysis-head-actions,
+  .analysis-head-actions .btn-pill,
+  .analysis-head-actions .btn-outline {
+    max-width: 100%;
+    white-space: normal;
+    text-align: center;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -61,8 +61,79 @@
     weeklyCapacityHours: 32,
     currency: "USD",
     workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
-    blockedDates: []
+    blockedDates: [],
+    intakeAnalyticsConsent: false
   };
+
+  const TRACKED_INTAKE_FIELDS = [
+    { key: "clientName", label: "Client Name", required: true },
+    { key: "title", label: "Project Title", required: true },
+    { key: "category", label: "Service Category", required: true },
+    { key: "expectedDeadline", label: "Expected Deadline", required: false },
+    { key: "originalRequest", label: "Original Project Request", required: true },
+    { key: "additionalContext", label: "Additional Context", required: false }
+  ];
+
+  const MARKETING_ASSET_MAP = {
+    linkedin: { draftField: "linkedinPost", label: "LinkedIn Post" },
+    social: { draftField: "socialCaption", label: "Social Caption" },
+    portfolio: { draftField: "portfolioDescription", label: "Portfolio Description" },
+    testimonial: { draftField: "testimonialQuote", label: "Client Testimonial" },
+    caseStudy: { draftField: "caseStudySummary", label: "Case Study" }
+  };
+
+  function createEmptyAnalytics() {
+    const fieldStats = {};
+    for (const f of TRACKED_INTAKE_FIELDS) {
+      fieldStats[f.key] = { completed: 0, skipped: 0 };
+    }
+    return {
+      startedCount: 0,
+      submittedCount: 0,
+      abandonedCount: 0,
+      resumedCount: 0,
+      totalSectionsCompleted: 0,
+      fieldStats,
+      categorySelections: {},
+      deadlineProvidedOnSubmit: 0,
+      deadlineSkippedOnSubmit: 0,
+      contextProvidedOnSubmit: 0,
+      contextSkippedOnSubmit: 0,
+      lastUpdatedAt: ""
+    };
+  }
+
+  function normalizeAnalytics(raw) {
+    const base = createEmptyAnalytics();
+    if (!raw || typeof raw !== "object") return base;
+    base.startedCount = Math.max(0, Number(raw.startedCount) || 0);
+    base.submittedCount = Math.max(0, Number(raw.submittedCount) || 0);
+    base.abandonedCount = Math.max(0, Number(raw.abandonedCount) || 0);
+    base.resumedCount = Math.max(0, Number(raw.resumedCount) || 0);
+    base.totalSectionsCompleted = Math.max(0, Number(raw.totalSectionsCompleted) || 0);
+    base.deadlineProvidedOnSubmit = Math.max(0, Number(raw.deadlineProvidedOnSubmit) || 0);
+    base.deadlineSkippedOnSubmit = Math.max(0, Number(raw.deadlineSkippedOnSubmit) || 0);
+    base.contextProvidedOnSubmit = Math.max(0, Number(raw.contextProvidedOnSubmit) || 0);
+    base.contextSkippedOnSubmit = Math.max(0, Number(raw.contextSkippedOnSubmit) || 0);
+    base.lastUpdatedAt = typeof raw.lastUpdatedAt === "string" ? raw.lastUpdatedAt : "";
+    for (const f of TRACKED_INTAKE_FIELDS) {
+      const entry = raw.fieldStats && raw.fieldStats[f.key];
+      if (entry && typeof entry === "object") {
+        base.fieldStats[f.key] = {
+          completed: Math.max(0, Number(entry.completed) || 0),
+          skipped: Math.max(0, Number(entry.skipped) || 0)
+        };
+      }
+    }
+    if (raw.categorySelections && typeof raw.categorySelections === "object") {
+      for (const [k, v] of Object.entries(raw.categorySelections)) {
+        if (PROJECT_CATEGORIES.includes(k)) {
+          base.categorySelections[k] = Math.max(0, Number(v) || 0);
+        }
+      }
+    }
+    return base;
+  }
 
   function sanitizeBlockedDates(raw) {
     const items = Array.isArray(raw)
@@ -101,12 +172,14 @@
     const settings = Object.assign({}, DEFAULT_SETTINGS, parsed?.settings || {});
     settings.workingDays = Array.isArray(settings.workingDays) ? settings.workingDays : [...DEFAULT_SETTINGS.workingDays];
     settings.blockedDates = sanitizeBlockedDates(settings.blockedDates);
+    settings.intakeAnalyticsConsent = Boolean(settings.intakeAnalyticsConsent);
     const seq = typeof parsed?.seq === "number" ? parsed.seq : projects.length;
     const scheduleSnapshot =
       parsed?.scheduleSnapshot && typeof parsed.scheduleSnapshot === "object"
         ? parsed.scheduleSnapshot
         : null;
-    return { projects, settings, seq, scheduleSnapshot };
+    const intakeAnalytics = normalizeAnalytics(parsed?.intakeAnalytics);
+    return { projects, settings, seq, scheduleSnapshot, intakeAnalytics };
   }
 
   function saveState(state) {
@@ -887,10 +960,340 @@
         blockedDates:
           nextSettings.blockedDates !== undefined
             ? sanitizeBlockedDates(nextSettings.blockedDates)
-            : sanitizeBlockedDates(state.settings.blockedDates)
+            : sanitizeBlockedDates(state.settings.blockedDates),
+        intakeAnalyticsConsent:
+          nextSettings.intakeAnalyticsConsent !== undefined
+            ? Boolean(nextSettings.intakeAnalyticsConsent)
+            : Boolean(state.settings.intakeAnalyticsConsent)
       });
       saveState(state);
       return state.settings;
+    },
+
+    /* =========================================================
+       LAYER 4 — CLIENT FEEDBACK & MARKETING INTELLIGENCE
+       ========================================================= */
+    saveClientFeedback(projectId, payload) {
+      const rating = Math.round(Number(payload?.rating) || 0);
+      if (rating < 1 || rating > 5) {
+        throw new Error("Rating must be between 1 and 5.");
+      }
+      const feedbackText = String(payload?.feedbackText || "").trim();
+      if (!feedbackText) {
+        throw new Error("Written client feedback is required.");
+      }
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const consent = Boolean(payload?.publicTestimonialConsent);
+      const now = new Date().toISOString();
+      target.feedbackRecord = {
+        rating,
+        feedbackText,
+        publicTestimonialConsent: consent,
+        consentUpdatedAt: now,
+        submittedAt: target.feedbackRecord?.submittedAt || now,
+        updatedAt: now
+      };
+
+      if (target.marketingReview && !consent) {
+        target.marketingReview.reviewed = Object.assign({}, target.marketingReview.reviewed, {
+          testimonial: false
+        });
+      }
+
+      target.updatedAt = now;
+      saveState(state);
+      return target;
+    },
+
+    saveFeedbackIntelligence(projectId, aiResponse) {
+      if (!aiResponse || typeof aiResponse !== "object" || !aiResponse.marketingDrafts) {
+        throw new Error("Invalid feedback intelligence payload.");
+      }
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const now = new Date().toISOString();
+      target.feedbackAnalysis = deepClone(aiResponse);
+      const drafts = aiResponse.marketingDrafts;
+      target.marketingReview = {
+        drafts: {
+          linkedinPost: String(drafts.linkedinPost || "").trim(),
+          socialCaption: String(drafts.socialCaption || "").trim(),
+          portfolioDescription: String(drafts.portfolioDescription || "").trim(),
+          testimonialQuote: String(drafts.testimonialQuote || "").trim(),
+          caseStudySummary: String(drafts.caseStudySummary || "").trim()
+        },
+        reviewed: {
+          linkedin: false,
+          social: false,
+          portfolio: false,
+          testimonial: false,
+          caseStudy: false
+        },
+        updatedAt: now
+      };
+
+      target.updatedAt = now;
+      saveState(state);
+      return target;
+    },
+
+    updateMarketingDraft(projectId, assetKey, patch) {
+      const meta = MARKETING_ASSET_MAP[assetKey];
+      if (!meta) {
+        throw new Error(`Unsupported marketing asset key: ${assetKey}`);
+      }
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.marketingReview) return null;
+
+      const review = target.marketingReview;
+      review.drafts = review.drafts || {};
+      review.reviewed = review.reviewed || {};
+
+      if (patch.text !== undefined) {
+        const cleanText = String(patch.text || "").trim();
+        if (!cleanText) {
+          throw new Error(`${meta.label} draft cannot be empty.`);
+        }
+        if (cleanText !== review.drafts[meta.draftField]) {
+          review.drafts[meta.draftField] = cleanText;
+          if (patch.reviewed === undefined) {
+            review.reviewed[assetKey] = false;
+          }
+        }
+      }
+
+      if (patch.reviewed !== undefined) {
+        const wantReviewed = Boolean(patch.reviewed);
+        if (assetKey === "testimonial" && wantReviewed && !target.feedbackRecord?.publicTestimonialConsent) {
+          throw new Error("Explicit client consent must be recorded before approving a public testimonial.");
+        }
+        review.reviewed[assetKey] = wantReviewed;
+      }
+
+      const now = new Date().toISOString();
+      review.updatedAt = now;
+      target.updatedAt = now;
+      saveState(state);
+      return target;
+    },
+
+    getFeedbackGrowthSummary() {
+      const projects = loadState().projects;
+      const completed = projects.filter((p) => p.status === "Completed");
+      const withFeedback = completed.filter((p) => p.feedbackRecord && p.feedbackRecord.feedbackText);
+      const analysed = withFeedback.filter((p) => p.feedbackAnalysis);
+
+      let ratingSum = 0;
+      let reviewedAssets = 0;
+      let totalAssets = 0;
+      let readyTestimonials = 0;
+      const improvements = [];
+
+      for (const p of withFeedback) {
+        ratingSum += Number(p.feedbackRecord.rating) || 0;
+        if (p.marketingReview && p.marketingReview.reviewed) {
+          const rev = p.marketingReview.reviewed;
+          for (const key of Object.keys(MARKETING_ASSET_MAP)) {
+            totalAssets++;
+            if (rev[key]) reviewedAssets++;
+          }
+          if (rev.testimonial && p.feedbackRecord.publicTestimonialConsent) {
+            readyTestimonials++;
+          }
+        }
+        if (p.feedbackAnalysis && Array.isArray(p.feedbackAnalysis.improvementSuggestions)) {
+          for (const s of p.feedbackAnalysis.improvementSuggestions.slice(0, 2)) {
+            improvements.push({
+              projectId: p.id,
+              projectTitle: p.title,
+              title: s.title,
+              priority: s.priority || "MEDIUM",
+              action: s.action
+            });
+          }
+        }
+      }
+
+      return {
+        completedCount: completed.length,
+        feedbackCount: withFeedback.length,
+        analysedCount: analysed.length,
+        averageRating: withFeedback.length ? Math.round((ratingSum / withFeedback.length) * 10) / 10 : 0,
+        reviewedAssets,
+        totalAssets,
+        readyTestimonials,
+        topImprovements: improvements.slice(0, 4)
+      };
+    },
+
+    /* =========================================================
+       LAYER 5 — CONSENT-BASED CLIENT INTAKE BEHAVIOUR ANALYTICS
+       ========================================================= */
+    setIntakeAnalyticsConsent(enabled) {
+      const state = loadState();
+      state.settings.intakeAnalyticsConsent = Boolean(enabled);
+      saveState(state);
+      return state.settings;
+    },
+
+    recordIntakeEvent(eventType, details = {}) {
+      const state = loadState();
+      if (!state.settings.intakeAnalyticsConsent) {
+        return { recorded: false, reason: "CONSENT_NOT_GRANTED" };
+      }
+
+      const analytics = state.intakeAnalytics || createEmptyAnalytics();
+      const now = new Date().toISOString();
+
+      if (eventType === "started") {
+        analytics.startedCount++;
+      } else if (eventType === "resumed") {
+        analytics.resumedCount++;
+      } else if (eventType === "abandoned" || eventType === "submitted") {
+        if (eventType === "abandoned") {
+          analytics.abandonedCount++;
+        } else {
+          analytics.submittedCount++;
+          const cat = String(details.category || "").trim();
+          if (PROJECT_CATEGORIES.includes(cat)) {
+            analytics.categorySelections[cat] = (analytics.categorySelections[cat] || 0) + 1;
+          }
+          if (details.fields?.expectedDeadline) {
+            analytics.deadlineProvidedOnSubmit++;
+          } else {
+            analytics.deadlineSkippedOnSubmit++;
+          }
+          if (details.fields?.additionalContext) {
+            analytics.contextProvidedOnSubmit++;
+          } else {
+            analytics.contextSkippedOnSubmit++;
+          }
+        }
+
+        const fields = details.fields || {};
+        let completedInEvent = 0;
+        for (const f of TRACKED_INTAKE_FIELDS) {
+          if (fields[f.key]) {
+            analytics.fieldStats[f.key].completed++;
+            completedInEvent++;
+          } else {
+            analytics.fieldStats[f.key].skipped++;
+          }
+        }
+        analytics.totalSectionsCompleted += completedInEvent;
+      }
+
+      analytics.lastUpdatedAt = now;
+      state.intakeAnalytics = analytics;
+      saveState(state);
+      return { recorded: true };
+    },
+
+    resetIntakeAnalytics() {
+      const state = loadState();
+      state.intakeAnalytics = createEmptyAnalytics();
+      saveState(state);
+      return state.intakeAnalytics;
+    },
+
+    getIntakeBehaviourInsights() {
+      const state = loadState();
+      const consent = Boolean(state.settings.intakeAnalyticsConsent);
+      const a = state.intakeAnalytics || createEmptyAnalytics();
+      const projects = state.projects || [];
+
+      const totalSessions = Math.max(a.startedCount, a.submittedCount + a.abandonedCount);
+      const completionRate = totalSessions > 0 ? Math.round((a.submittedCount / totalSessions) * 100) : 0;
+      const abandonmentRate = totalSessions > 0 ? Math.round((a.abandonedCount / totalSessions) * 100) : 0;
+
+      const fieldBreakdown = TRACKED_INTAKE_FIELDS.map((f) => {
+        const st = a.fieldStats[f.key] || { completed: 0, skipped: 0 };
+        const total = st.completed + st.skipped;
+        const skipRate = total > 0 ? Math.round((st.skipped / total) * 100) : 0;
+        return {
+          key: f.key,
+          label: f.label,
+          required: f.required,
+          completed: st.completed,
+          skipped: st.skipped,
+          total,
+          skipRate
+        };
+      }).sort((x, y) => y.skipRate - x.skipRate || y.skipped - x.skipped);
+
+      const frictionSuggestions = [];
+      if (a.abandonedCount > 0 && abandonmentRate >= 25) {
+        frictionSuggestions.push({
+          title: "Reduce early intake drop-off",
+          detail: `${abandonmentRate}% of tracked intake sessions were abandoned before submission. Consider simplifying initial prompts or highlighting that optional fields can wait until scoping.`
+        });
+      }
+      const deadlineStat = fieldBreakdown.find((f) => f.key === "expectedDeadline");
+      if (deadlineStat && deadlineStat.total > 0 && deadlineStat.skipRate >= 50) {
+        frictionSuggestions.push({
+          title: "Clarify timeline expectations",
+          detail: `Expected Deadline was left blank in ${deadlineStat.skipRate}% of tracked sessions. Offering quick timeline presets (e.g. 2 weeks / 1 month / flexible) can reduce vague "ASAP" requests.`
+        });
+      }
+      const contextStat = fieldBreakdown.find((f) => f.key === "additionalContext");
+      if (contextStat && contextStat.total > 0 && contextStat.skipRate >= 50) {
+        frictionSuggestions.push({
+          title: "Prompt for practical kickoff context",
+          detail: `Additional Context was skipped ${contextStat.skipRate}% of the time. Prompt specifically for existing links, brand assets, or stakeholder availability.`
+        });
+      }
+      if (a.resumedCount > 0) {
+        frictionSuggestions.push({
+          title: "Multi-step draft saving adds value",
+          detail: `${a.resumedCount} client intake session(s) resumed after pausing mid-form; preserving partial draft fields prevented lost requests.`
+        });
+      }
+
+      // Explicit non-PII client preferences derived strictly from selected categories & structured project fields
+      const categoryCounts = {};
+      let explicitDeadlineProjects = 0;
+      let explicitContextProjects = 0;
+      for (const p of projects) {
+        if (p.category) {
+          categoryCounts[p.category] = (categoryCounts[p.category] || 0) + 1;
+        }
+        if (p.expectedDeadline && String(p.expectedDeadline).trim()) explicitDeadlineProjects++;
+        if (p.additionalContext && String(p.additionalContext).trim()) explicitContextProjects++;
+      }
+
+      const topCategories = Object.entries(categoryCounts)
+        .sort((x, y) => y[1] - x[1])
+        .map(([category, count]) => ({
+          category,
+          count,
+          sharePercent: projects.length ? Math.round((count / projects.length) * 100) : 0
+        }));
+
+      return {
+        consentEnabled: consent,
+        analytics: a,
+        totalSessions,
+        completionRate,
+        abandonmentRate,
+        fieldBreakdown,
+        frictionSuggestions,
+        preferences: {
+          projectCount: projects.length,
+          topCategories,
+          explicitDeadlineRate: projects.length
+            ? Math.round((explicitDeadlineProjects / projects.length) * 100)
+            : 0,
+          additionalContextRate: projects.length
+            ? Math.round((explicitContextProjects / projects.length) * 100)
+            : 0
+        }
+      };
     },
 
     buildScheduleRequestPayload(planningStartDate) {
@@ -1181,7 +1584,16 @@
           additionalContext: "Completed final sign-off and delivered full copy package.",
           status: "Completed",
           createdAt: iso(14),
-          updatedAt: iso(3)
+          updatedAt: iso(3),
+          feedbackRecord: {
+            rating: 5,
+            feedbackText:
+              "The wholesale pitch deck and cafe onboarding guide gave our sales team clear talking points from day one. We only wished we had aligned on tone examples earlier during week one.",
+            publicTestimonialConsent: false,
+            consentUpdatedAt: iso(2),
+            submittedAt: iso(2),
+            updatedAt: iso(2)
+          }
         }
       ];
 
