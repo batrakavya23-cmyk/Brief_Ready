@@ -14,6 +14,7 @@ public class TaskItemDto {
     private List<String> dependencies = new ArrayList<>();
     private List<String> relatedRequirementIds = new ArrayList<>();
     private List<String> acceptanceCriteria = new ArrayList<>();
+    private List<SubtaskDto> subtasks = new ArrayList<>();
 
     public String getTaskId() {
         return taskId;
@@ -85,5 +86,13 @@ public class TaskItemDto {
 
     public void setAcceptanceCriteria(List<String> acceptanceCriteria) {
         this.acceptanceCriteria = acceptanceCriteria;
+    }
+
+    public List<SubtaskDto> getSubtasks() {
+        return subtasks;
+    }
+
+    public void setSubtasks(List<SubtaskDto> subtasks) {
+        this.subtasks = subtasks;
     }
 }

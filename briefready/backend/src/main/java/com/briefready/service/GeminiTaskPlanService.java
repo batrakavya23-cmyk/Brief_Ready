@@ -32,7 +32,7 @@ public class GeminiTaskPlanService {
             - Do NOT invent confirmed requirements, client approvals, technologies, budgets, or deadlines that are not supported by the approved scope.
             - For any requirement marked UNCLEAR or MISSING in the approved scope, do NOT generate executable tasks that assume an unconfirmed answer; record those unresolved dependencies in planningNotes instead.
             - Break down CONFIRMED deliverables and features into meaningful tasks grouped into logical phases.
-            - Create subtasks only when they add genuine value. Avoid duplicate or overly granular tasks.
+            - Include optional subtasks (subtaskId, title) only when a task benefits from concrete sub-steps; otherwise use an empty array. Avoid duplicate or overly granular tasks.
             - Every task must reference valid phaseId values from phases and valid requirementId values from the provided approvedRequirements.
             - Identify genuine task dependencies using taskId references without any self-dependencies or circular dependencies.
             - Assign HIGH, MEDIUM, or LOW priority.
@@ -202,6 +202,16 @@ public class GeminiTaskPlanService {
                 .propertyOrdering(List.of("phaseId", "phaseName", "description"))
                 .build();
 
+        Schema subtaskSchema = Schema.builder()
+                .type(Type.Known.OBJECT)
+                .properties(Map.of(
+                        "subtaskId", Schema.builder().type(Type.Known.STRING).build(),
+                        "title", Schema.builder().type(Type.Known.STRING).build()
+                ))
+                .required(List.of("subtaskId", "title"))
+                .propertyOrdering(List.of("subtaskId", "title"))
+                .build();
+
         Schema taskSchema = Schema.builder()
                 .type(Type.Known.OBJECT)
                 .properties(Map.of(
@@ -225,6 +235,10 @@ public class GeminiTaskPlanService {
                         "acceptanceCriteria", Schema.builder()
                                 .type(Type.Known.ARRAY)
                                 .items(Schema.builder().type(Type.Known.STRING).build())
+                                .build(),
+                        "subtasks", Schema.builder()
+                                .type(Type.Known.ARRAY)
+                                .items(subtaskSchema)
                                 .build()
                 ))
                 .required(List.of(
@@ -233,7 +247,7 @@ public class GeminiTaskPlanService {
                 ))
                 .propertyOrdering(List.of(
                         "taskId", "phaseId", "title", "description", "priority",
-                        "estimatedHours", "dependencies", "relatedRequirementIds", "acceptanceCriteria"
+                        "estimatedHours", "dependencies", "relatedRequirementIds", "acceptanceCriteria", "subtasks"
                 ))
                 .build();
 
@@ -264,6 +278,15 @@ public class GeminiTaskPlanService {
                 "required", List.of("phaseId", "phaseName", "description")
         );
 
+        Map<String, Object> subtaskSchema = Map.of(
+                "type", "object",
+                "properties", Map.of(
+                        "subtaskId", Map.of("type", "string"),
+                        "title", Map.of("type", "string")
+                ),
+                "required", List.of("subtaskId", "title")
+        );
+
         Map<String, Object> taskSchema = Map.of(
                 "type", "object",
                 "properties", Map.of(
@@ -287,6 +310,10 @@ public class GeminiTaskPlanService {
                         "acceptanceCriteria", Map.of(
                                 "type", "array",
                                 "items", Map.of("type", "string")
+                        ),
+                        "subtasks", Map.of(
+                                "type", "array",
+                                "items", subtaskSchema
                         )
                 ),
                 "required", List.of(

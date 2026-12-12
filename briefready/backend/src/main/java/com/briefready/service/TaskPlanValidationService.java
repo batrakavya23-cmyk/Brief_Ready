@@ -1,6 +1,7 @@
 package com.briefready.service;
 
 import com.briefready.dto.ApprovedRequirementDto;
+import com.briefready.dto.SubtaskDto;
 import com.briefready.dto.TaskItemDto;
 import com.briefready.dto.TaskPhaseDto;
 import com.briefready.dto.TaskPlanResponse;
@@ -150,6 +151,26 @@ public class TaskPlanValidationService {
                 }
             }
 
+            List<SubtaskDto> cleanSubtasks = new ArrayList<>();
+            if (t.getSubtasks() != null) {
+                Set<String> subtaskIds = new HashSet<>();
+                for (int si = 0; si < t.getSubtasks().size(); si++) {
+                    SubtaskDto sub = t.getSubtasks().get(si);
+                    if (sub == null || isBlank(sub.getSubtaskId()) || isBlank(sub.getTitle())) {
+                        throw new InvalidModelOutputException(
+                                "Subtask at index " + si + " in task " + taskId + " is missing subtaskId or title."
+                        );
+                    }
+                    String sid = sub.getSubtaskId().trim();
+                    if (!subtaskIds.add(sid)) {
+                        throw new InvalidModelOutputException(
+                                "Duplicate subtaskId '" + sid + "' detected in task " + taskId + "."
+                        );
+                    }
+                    cleanSubtasks.add(new SubtaskDto(sid, sub.getTitle().trim()));
+                }
+            }
+
             TaskItemDto cleanTask = new TaskItemDto();
             cleanTask.setTaskId(taskId);
             cleanTask.setPhaseId(phaseId);
@@ -160,6 +181,7 @@ public class TaskPlanValidationService {
             cleanTask.setDependencies(cleanDeps);
             cleanTask.setRelatedRequirementIds(cleanReqIds);
             cleanTask.setAcceptanceCriteria(cleanCriteria);
+            cleanTask.setSubtasks(cleanSubtasks);
             validatedTasks.add(cleanTask);
         }
 

@@ -1,10 +1,8 @@
 /**
- * BriefReady Workspace Data Repository (Milestone 1 — localStorage adapter)
+ * BriefReady Workspace Data Repository (Milestones 1–3 — localStorage adapter)
  *
- * Designed with clean async-compatible repository methods and DTO shapes so
- * each method can later be swapped for Spring Boot REST API calls
- * (e.g., GET/POST /api/projects, PATCH /api/projects/{id}/status)
- * without rewriting UI components.
+ * Designed with clean repository methods and DTO shapes so each method can
+ * later be swapped for Spring Boot REST API calls without rewriting UI views.
  *
  * Security note: Never store credentials, tokens, or sensitive secrets here.
  */
@@ -32,12 +30,55 @@
     "Other"
   ];
 
+  const SCOPE_STATUSES = [
+    "ANALYSIS_PENDING",
+    "NEEDS_CLARIFICATION",
+    "READY_FOR_APPROVAL",
+    "APPROVED"
+  ];
+
+  const REQUIREMENT_CATEGORIES = [
+    "DELIVERABLE",
+    "FEATURE",
+    "DESIGN",
+    "CONTENT",
+    "TECHNICAL",
+    "DEADLINE",
+    "BUDGET",
+    "RESPONSIBILITY",
+    "ACCEPTANCE_CRITERIA",
+    "OTHER"
+  ];
+
+  const REQUIREMENT_STATUSES = ["CONFIRMED", "UNCLEAR", "MISSING"];
+  const PRIORITIES = ["HIGH", "MEDIUM", "LOW"];
+  // Active execution statuses exposed for selection; legacy "BLOCKED" remains readable for backward compatibility.
+  const TASK_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "COMPLETED"];
+  const ALL_TASK_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "COMPLETED", "BLOCKED"];
+
   const DEFAULT_SETTINGS = {
     studioName: "Independent Freelance Studio",
     weeklyCapacityHours: 32,
     currency: "USD",
-    workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"]
+    workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+    blockedDates: []
   };
+
+  function sanitizeBlockedDates(raw) {
+    const items = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+      ? raw.split(/[\s,;]+/)
+      : [];
+    const unique = new Set();
+    for (const item of items) {
+      const val = String(item || "").trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) continue;
+      const ms = Date.parse(`${val}T00:00:00Z`);
+      if (!Number.isNaN(ms)) unique.add(val);
+    }
+    return Array.from(unique).sort();
+  }
 
   function safeParse(raw) {
     try {
@@ -49,13 +90,23 @@
     }
   }
 
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
   function loadState() {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     const parsed = raw ? safeParse(raw) : null;
     const projects = Array.isArray(parsed?.projects) ? parsed.projects : [];
     const settings = Object.assign({}, DEFAULT_SETTINGS, parsed?.settings || {});
+    settings.workingDays = Array.isArray(settings.workingDays) ? settings.workingDays : [...DEFAULT_SETTINGS.workingDays];
+    settings.blockedDates = sanitizeBlockedDates(settings.blockedDates);
     const seq = typeof parsed?.seq === "number" ? parsed.seq : projects.length;
-    return { projects, settings, seq };
+    const scheduleSnapshot =
+      parsed?.scheduleSnapshot && typeof parsed.scheduleSnapshot === "object"
+        ? parsed.scheduleSnapshot
+        : null;
+    return { projects, settings, seq, scheduleSnapshot };
   }
 
   function saveState(state) {
@@ -77,19 +128,242 @@
     });
   }
 
+  function fnv1aHash(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function computeScopeDigest(project, scopeReview) {
+    const sr = scopeReview || project.scopeReview || {};
+    const reqs = Array.isArray(sr.workingRequirements) ? sr.workingRequirements : [];
+    const canonical = JSON.stringify({
+      title: String(project.title || "").trim(),
+      category: String(project.category || "").trim(),
+      expectedDeadline: String(project.expectedDeadline || "").trim(),
+      clarificationNotes: String(sr.clarificationNotes || "").trim(),
+      requirements: reqs.map((r) => ({
+        requirementId: r.requirementId,
+        title: String(r.title || "").trim(),
+        category: String(r.category || "").toUpperCase(),
+        status: String(r.status || "").toUpperCase(),
+        description: String(r.description || "").trim(),
+        evidenceQuote: String(r.evidenceQuote || ""),
+        explanation: String(r.explanation || "").trim(),
+        clarificationAnswer: String(r.clarificationAnswer || "").trim()
+      }))
+    });
+    return fnv1aHash(canonical);
+  }
+
+  function seedRequirementsFromAnalysis(analysis) {
+    const rawReqs = Array.isArray(analysis?.requirements) ? analysis.requirements : [];
+    return rawReqs.map((r, idx) => ({
+      requirementId: `REQ_${idx + 1}`,
+      title: String(r.title || "").trim(),
+      category: String(r.category || "OTHER").toUpperCase(),
+      status: String(r.status || "UNCLEAR").toUpperCase(),
+      description: String(r.description || "").trim(),
+      evidenceQuote: String(r.evidenceQuote || ""),
+      evidenceVerified: Boolean(r.evidenceVerified),
+      explanation: String(r.explanation || "").trim(),
+      clarificationAnswer: "",
+      source: "AI"
+    }));
+  }
+
+  function computeNonApprovedStatus(project, workingRequirements) {
+    if (!project.analysis && (!workingRequirements || workingRequirements.length === 0)) {
+      return "ANALYSIS_PENDING";
+    }
+    if (!workingRequirements || workingRequirements.length === 0) {
+      return "NEEDS_CLARIFICATION";
+    }
+    const hasUnresolved = workingRequirements.some((r) => r.status !== "CONFIRMED");
+    return hasUnresolved ? "NEEDS_CLARIFICATION" : "READY_FOR_APPROVAL";
+  }
+
+  function ensureScopeReview(project) {
+    if (project.scopeReview && typeof project.scopeReview === "object") {
+      if (!Array.isArray(project.scopeReview.workingRequirements)) {
+        project.scopeReview.workingRequirements = [];
+      }
+      if (!project.scopeReview.status) {
+        project.scopeReview.status = computeNonApprovedStatus(
+          project,
+          project.scopeReview.workingRequirements
+        );
+      }
+      if (typeof project.scopeReview.scopeVersion !== "number") {
+        project.scopeReview.scopeVersion = project.scopeReview.approvedSnapshot?.scopeVersion || 0;
+      }
+      if (typeof project.scopeReview.clarificationNotes !== "string") {
+        project.scopeReview.clarificationNotes = "";
+      }
+      if (typeof project.scopeReview.invalidatedReason !== "string") {
+        project.scopeReview.invalidatedReason = "";
+      }
+      return project.scopeReview;
+    }
+
+    const seededReqs = project.analysis ? seedRequirementsFromAnalysis(project.analysis) : [];
+    const sr = {
+      status: computeNonApprovedStatus(project, seededReqs),
+      scopeVersion: 0,
+      workingRequirements: seededReqs,
+      clarificationNotes: "",
+      approvedSnapshot: null,
+      invalidatedReason: ""
+    };
+    project.scopeReview = sr;
+    return sr;
+  }
+
+  function applyScopeMutation(project, reason) {
+    const sr = ensureScopeReview(project);
+    if (sr.status === "APPROVED" || sr.approvedSnapshot) {
+      sr.approvedSnapshot = null;
+      sr.invalidatedReason =
+        reason || "Requirements were edited after approval. Review and re-approve scope before generating tasks.";
+      if (project.taskPlan) {
+        project.taskPlan.outdated = true;
+      }
+    }
+    sr.status = computeNonApprovedStatus(project, sr.workingRequirements);
+  }
+
+  function nextRequirementId(workingRequirements) {
+    let maxNum = 0;
+    for (const r of workingRequirements) {
+      const m = /^REQ_(\d+)$/.exec(String(r.requirementId || ""));
+      if (m) {
+        maxNum = Math.max(maxNum, Number(m[1]));
+      }
+    }
+    return `REQ_${maxNum + 1}`;
+  }
+
+  function normalizeSubtasks(rawSubtasks) {
+    if (!Array.isArray(rawSubtasks)) return [];
+    return rawSubtasks
+      .filter((s) => s && typeof s === "object" && String(s.title || "").trim())
+      .map((s, idx) => ({
+        subtaskId: String(s.subtaskId || `SUB_${idx + 1}`).trim(),
+        title: String(s.title).trim(),
+        completed: Boolean(s.completed)
+      }));
+  }
+
+  function normalizeTaskRecord(t) {
+    if (!t || typeof t !== "object") return t;
+    const rawStatus = String(t.status || "NOT_STARTED").trim().toUpperCase();
+    const status = ALL_TASK_STATUSES.includes(rawStatus) ? rawStatus : "NOT_STARTED";
+    const hours = Number(t.estimatedHours) || 1;
+    const aiHours = Number(t.aiSuggestedHours) || hours;
+    return {
+      taskId: String(t.taskId || ""),
+      phaseId: String(t.phaseId || ""),
+      title: String(t.title || "").trim(),
+      description: String(t.description || "").trim(),
+      priority: PRIORITIES.includes(String(t.priority || "").toUpperCase())
+        ? String(t.priority).toUpperCase()
+        : "MEDIUM",
+      estimatedHours: hours,
+      aiSuggestedHours: aiHours,
+      dependencies: Array.isArray(t.dependencies) ? [...t.dependencies] : [],
+      relatedRequirementIds: Array.isArray(t.relatedRequirementIds) ? [...t.relatedRequirementIds] : [],
+      acceptanceCriteria: Array.isArray(t.acceptanceCriteria) ? [...t.acceptanceCriteria] : [],
+      subtasks: normalizeSubtasks(t.subtasks),
+      status
+    };
+  }
+
+  function ensureTaskPlan(project) {
+    if (!project || !project.taskPlan || typeof project.taskPlan !== "object") return null;
+    if (!Array.isArray(project.taskPlan.phases)) project.taskPlan.phases = [];
+    if (!Array.isArray(project.taskPlan.tasks)) project.taskPlan.tasks = [];
+    project.taskPlan.tasks = project.taskPlan.tasks.map(normalizeTaskRecord);
+    return project.taskPlan;
+  }
+
+  function nextSubtaskId(subtasks) {
+    let maxNum = 0;
+    for (const s of subtasks || []) {
+      const m = /^SUB_(\d+)$/.exec(String(s.subtaskId || ""));
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    }
+    return `SUB_${maxNum + 1}`;
+  }
+
+  function resolveDependenciesInternal(project, task) {
+    const deps = Array.isArray(task?.dependencies) ? task.dependencies : [];
+    if (!deps.length) {
+      return { isBlocked: false, blockingTasks: [], totalDependencies: 0, completedDependencies: 0 };
+    }
+    const taskMap = new Map();
+    const allTasks = project?.taskPlan?.tasks || [];
+    for (const item of allTasks) {
+      taskMap.set(item.taskId, item);
+    }
+    const blockingTasks = [];
+    let completedDependencies = 0;
+    for (const depId of deps) {
+      const depTask = taskMap.get(depId);
+      if (depTask && depTask.status === "COMPLETED") {
+        completedDependencies++;
+      } else {
+        blockingTasks.push({
+          taskId: depId,
+          title: depTask ? depTask.title : depId,
+          status: depTask ? depTask.status : "MISSING"
+        });
+      }
+    }
+    return {
+      isBlocked: blockingTasks.length > 0,
+      blockingTasks,
+      totalDependencies: deps.length,
+      completedDependencies
+    };
+  }
+
   const BriefReadyStore = {
     STATUSES: PROJECT_STATUSES,
     ACTIVE_STATUSES,
     CATEGORIES: PROJECT_CATEGORIES,
+    SCOPE_STATUSES,
+    REQUIREMENT_CATEGORIES,
+    REQUIREMENT_STATUSES,
+    PRIORITIES,
+    TASK_STATUSES,
+    ALL_TASK_STATUSES,
 
     listProjects() {
       const state = loadState();
+      state.projects.forEach((p) => {
+        ensureScopeReview(p);
+        ensureTaskPlan(p);
+      });
       return sortNewestFirst(state.projects);
     },
 
     getProject(id) {
       const state = loadState();
-      return state.projects.find((p) => p.id === id) || null;
+      const found = state.projects.find((p) => p.id === id) || null;
+      if (found) {
+        ensureScopeReview(found);
+        ensureTaskPlan(found);
+      }
+      return found;
+    },
+
+    getCurrentScopeDigest(project) {
+      if (!project) return "";
+      const sr = ensureScopeReview(project);
+      return computeScopeDigest(project, sr);
     },
 
     createProject(payload) {
@@ -108,7 +382,16 @@
         additionalContext: payload.additionalContext ? String(payload.additionalContext) : "",
         status: "Request Received",
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        scopeReview: {
+          status: "ANALYSIS_PENDING",
+          scopeVersion: 0,
+          workingRequirements: [],
+          clarificationNotes: "",
+          approvedSnapshot: null,
+          invalidatedReason: ""
+        },
+        taskPlan: null
       };
 
       state.projects.push(project);
@@ -137,10 +420,439 @@
       const state = loadState();
       const target = state.projects.find((p) => p.id === id);
       if (!target) return null;
-      target.analysis = JSON.parse(JSON.stringify(analysis));
+
+      // Preserve raw AI analysis separately from editable working scope
+      target.analysis = deepClone(analysis);
+      const sr = ensureScopeReview(target);
+      const hadApproval = sr.status === "APPROVED" || Boolean(sr.approvedSnapshot);
+
+      sr.workingRequirements = seedRequirementsFromAnalysis(target.analysis);
+      sr.approvedSnapshot = null;
+      sr.invalidatedReason = hadApproval
+        ? "Scope was refreshed from a new AI analysis. Review and re-approve before generating tasks."
+        : "";
+      sr.status = computeNonApprovedStatus(target, sr.workingRequirements);
+
+      if (target.taskPlan) {
+        target.taskPlan.outdated = true;
+      }
+
       target.updatedAt = new Date().toISOString();
       saveState(state);
       return target;
+    },
+
+    updateRequirement(projectId, requirementId, patch) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      const item = sr.workingRequirements.find((r) => r.requirementId === requirementId);
+      if (!item) return null;
+
+      if (patch.title !== undefined) item.title = String(patch.title).trim();
+      if (patch.description !== undefined) item.description = String(patch.description).trim();
+      if (patch.category !== undefined) {
+        const cat = String(patch.category).trim().toUpperCase();
+        if (REQUIREMENT_CATEGORIES.includes(cat)) item.category = cat;
+      }
+      if (patch.status !== undefined) {
+        const st = String(patch.status).trim().toUpperCase();
+        if (REQUIREMENT_STATUSES.includes(st)) item.status = st;
+      }
+      if (patch.evidenceQuote !== undefined) {
+        const nextQuote = String(patch.evidenceQuote);
+        item.evidenceQuote = nextQuote;
+        item.evidenceVerified =
+          item.status !== "MISSING" &&
+          nextQuote.length > 0 &&
+          target.originalRequest.includes(nextQuote);
+      }
+      if (patch.explanation !== undefined) item.explanation = String(patch.explanation).trim();
+      if (patch.clarificationAnswer !== undefined) {
+        item.clarificationAnswer = String(patch.clarificationAnswer).trim();
+      }
+
+      applyScopeMutation(target, `Requirement "${item.title}" was updated after approval.`);
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    addManualRequirement(projectId, payload) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      const reqId = nextRequirementId(sr.workingRequirements);
+      const quote = payload.evidenceQuote ? String(payload.evidenceQuote) : "";
+      const category = REQUIREMENT_CATEGORIES.includes(String(payload.category || "").toUpperCase())
+        ? String(payload.category).toUpperCase()
+        : "FEATURE";
+      const status = REQUIREMENT_STATUSES.includes(String(payload.status || "").toUpperCase())
+        ? String(payload.status).toUpperCase()
+        : "CONFIRMED";
+
+      sr.workingRequirements.push({
+        requirementId: reqId,
+        title: String(payload.title || "").trim(),
+        category,
+        status,
+        description: String(payload.description || "").trim(),
+        evidenceQuote: quote,
+        evidenceVerified: quote.length > 0 && target.originalRequest.includes(quote),
+        explanation: String(payload.explanation || "Added manually during freelancer scope review.").trim(),
+        clarificationAnswer: String(payload.clarificationAnswer || "").trim(),
+        source: "MANUAL"
+      });
+
+      applyScopeMutation(target, `Requirement "${String(payload.title || "").trim()}" was added after approval.`);
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    removeRequirement(projectId, requirementId) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      const before = sr.workingRequirements.length;
+      sr.workingRequirements = sr.workingRequirements.filter((r) => r.requirementId !== requirementId);
+      if (sr.workingRequirements.length === before) return target;
+
+      applyScopeMutation(target, `Requirement ${requirementId} was removed after approval.`);
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    updateClarificationNotes(projectId, notes) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      const nextNotes = String(notes ?? "");
+      if (sr.clarificationNotes === nextNotes) return target;
+
+      sr.clarificationNotes = nextNotes;
+      applyScopeMutation(target, "Clarification notes were updated after scope approval.");
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    approveProjectScope(projectId, options = {}) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      if (!sr.workingRequirements.length) {
+        throw new Error("Add or extract at least one requirement before approving scope.");
+      }
+
+      const confirmedCount = sr.workingRequirements.filter((r) => r.status === "CONFIRMED").length;
+      if (confirmedCount === 0) {
+        throw new Error("At least one CONFIRMED requirement is required before approving project scope.");
+      }
+
+      const unresolvedCount = sr.workingRequirements.filter((r) => r.status !== "CONFIRMED").length;
+      if (unresolvedCount > 0 && !options.acknowledgeUnresolved) {
+        throw new Error("Acknowledge the remaining unclear or missing items before approving this scope.");
+      }
+
+      const approvedBy = String(options.approvedBy || state.settings.studioName || "Freelancer").trim();
+      if (!approvedBy) {
+        throw new Error("Approver name is required.");
+      }
+
+      const nextVersion = (sr.scopeVersion || 0) + 1;
+      const now = new Date().toISOString();
+      const digest = computeScopeDigest(target, sr);
+
+      sr.scopeVersion = nextVersion;
+      sr.status = "APPROVED";
+      sr.invalidatedReason = "";
+      sr.approvedSnapshot = {
+        scopeVersion: nextVersion,
+        approvedAt: now,
+        approvedBy,
+        approvalRole: "FREELANCER_INTERNAL",
+        unresolvedCount,
+        acknowledgedUnresolved: Boolean(options.acknowledgeUnresolved),
+        clarificationNotes: sr.clarificationNotes,
+        requirements: deepClone(sr.workingRequirements),
+        digest
+      };
+
+      if (target.taskPlan && target.taskPlan.scopeVersion !== nextVersion) {
+        target.taskPlan.outdated = true;
+      }
+
+      target.updatedAt = now;
+      saveState(state);
+      return target;
+    },
+
+    saveTaskPlan(projectId, planResponse) {
+      if (!planResponse || typeof planResponse !== "object") {
+        throw new Error("Task plan payload must be a valid object.");
+      }
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target) return null;
+
+      const sr = ensureScopeReview(target);
+      const phases = Array.isArray(planResponse.phases) ? deepClone(planResponse.phases) : [];
+      const tasks = Array.isArray(planResponse.tasks)
+        ? planResponse.tasks.map((t) =>
+            normalizeTaskRecord({
+              ...t,
+              aiSuggestedHours: Number(t.estimatedHours) || 1,
+              subtasks: Array.isArray(t.subtasks)
+                ? t.subtasks.map((s, idx) => ({
+                    subtaskId: String(s.subtaskId || `SUB_${idx + 1}`).trim(),
+                    title: String(s.title || "").trim(),
+                    completed: Boolean(s.completed)
+                  }))
+                : [],
+              status: ALL_TASK_STATUSES.includes(String(t.status || "").toUpperCase())
+                ? String(t.status).toUpperCase()
+                : "NOT_STARTED"
+            })
+          )
+        : [];
+
+      target.taskPlan = {
+        planSummary: String(planResponse.planSummary || "").trim(),
+        phases,
+        tasks,
+        planningNotes: Array.isArray(planResponse.planningNotes) ? [...planResponse.planningNotes] : [],
+        scopeVersion: planResponse.scopeVersion || sr.scopeVersion || 1,
+        model: planResponse.model || "gemini-4-hydrogen",
+        generatedAt: planResponse.generatedAt || new Date().toISOString(),
+        estimatesAreSuggestions: true,
+        outdated: false
+      };
+
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    updateTask(projectId, taskId, patch) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.taskPlan || !Array.isArray(target.taskPlan.tasks)) return null;
+
+      ensureTaskPlan(target);
+      const task = target.taskPlan.tasks.find((t) => t.taskId === taskId);
+      if (!task) return null;
+
+      if (patch.title !== undefined && String(patch.title).trim()) {
+        task.title = String(patch.title).trim();
+      }
+      if (patch.description !== undefined && String(patch.description).trim()) {
+        task.description = String(patch.description).trim();
+      }
+      if (patch.priority !== undefined) {
+        const p = String(patch.priority).trim().toUpperCase();
+        if (PRIORITIES.includes(p)) task.priority = p;
+      }
+      if (patch.estimatedHours !== undefined) {
+        const hrs = Number(patch.estimatedHours);
+        if (Number.isFinite(hrs) && hrs > 0 && hrs <= 200) {
+          task.estimatedHours = Math.round(hrs * 10) / 10;
+        }
+      }
+      if (patch.status !== undefined) {
+        const st = String(patch.status).trim().toUpperCase();
+        if (ALL_TASK_STATUSES.includes(st)) task.status = st;
+      }
+
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    addSubtask(projectId, taskId, title) {
+      const cleanTitle = String(title || "").trim();
+      if (!cleanTitle) {
+        throw new Error("Subtask title is required.");
+      }
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.taskPlan) return null;
+      ensureTaskPlan(target);
+      const task = target.taskPlan.tasks.find((t) => t.taskId === taskId);
+      if (!task) return null;
+
+      const subtask = {
+        subtaskId: nextSubtaskId(task.subtasks),
+        title: cleanTitle,
+        completed: false
+      };
+      task.subtasks.push(subtask);
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    toggleSubtask(projectId, taskId, subtaskId) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.taskPlan) return null;
+      ensureTaskPlan(target);
+      const task = target.taskPlan.tasks.find((t) => t.taskId === taskId);
+      if (!task) return null;
+      const sub = task.subtasks.find((s) => s.subtaskId === subtaskId);
+      if (!sub) return null;
+
+      sub.completed = !sub.completed;
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    updateSubtask(projectId, taskId, subtaskId, patch) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.taskPlan) return null;
+      ensureTaskPlan(target);
+      const task = target.taskPlan.tasks.find((t) => t.taskId === taskId);
+      if (!task) return null;
+      const sub = task.subtasks.find((s) => s.subtaskId === subtaskId);
+      if (!sub) return null;
+
+      if (patch.title !== undefined && String(patch.title).trim()) {
+        sub.title = String(patch.title).trim();
+      }
+      if (patch.completed !== undefined) {
+        sub.completed = Boolean(patch.completed);
+      }
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    removeSubtask(projectId, taskId, subtaskId) {
+      const state = loadState();
+      const target = state.projects.find((p) => p.id === projectId);
+      if (!target || !target.taskPlan) return null;
+      ensureTaskPlan(target);
+      const task = target.taskPlan.tasks.find((t) => t.taskId === taskId);
+      if (!task) return null;
+
+      const before = task.subtasks.length;
+      task.subtasks = task.subtasks.filter((s) => s.subtaskId !== subtaskId);
+      if (task.subtasks.length === before) return target;
+
+      target.updatedAt = new Date().toISOString();
+      saveState(state);
+      return target;
+    },
+
+    resolveTaskDependencies(projectOrId, task) {
+      const project = typeof projectOrId === "string" ? this.getProject(projectOrId) : projectOrId;
+      if (!project) {
+        return { isBlocked: false, blockingTasks: [], totalDependencies: 0, completedDependencies: 0 };
+      }
+      ensureTaskPlan(project);
+      return resolveDependenciesInternal(project, task);
+    },
+
+    getProjectProgress(projectOrId) {
+      const project = typeof projectOrId === "string" ? this.getProject(projectOrId) : projectOrId;
+      if (!project || !project.taskPlan || !Array.isArray(project.taskPlan.tasks) || project.taskPlan.tasks.length === 0) {
+        return {
+          hasTasks: false,
+          totalTasks: 0,
+          completedTasks: 0,
+          inProgressTasks: 0,
+          notStartedTasks: 0,
+          legacyBlockedTasks: 0,
+          blockedByDepsTasks: 0,
+          totalHours: 0,
+          completedHours: 0,
+          remainingHours: 0,
+          totalSubtasks: 0,
+          completedSubtasks: 0,
+          percentComplete: 0
+        };
+      }
+
+      ensureTaskPlan(project);
+      const tasks = project.taskPlan.tasks;
+      let completedTasks = 0;
+      let inProgressTasks = 0;
+      let notStartedTasks = 0;
+      let legacyBlockedTasks = 0;
+      let blockedByDepsTasks = 0;
+      let totalHours = 0;
+      let completedHours = 0;
+      let totalSubtasks = 0;
+      let completedSubtasks = 0;
+
+      for (const t of tasks) {
+        const hrs = Number(t.estimatedHours) || 0;
+        totalHours += hrs;
+        if (t.status === "COMPLETED") {
+          completedTasks++;
+          completedHours += hrs;
+        } else if (t.status === "IN_PROGRESS") {
+          inProgressTasks++;
+        } else if (t.status === "BLOCKED") {
+          legacyBlockedTasks++;
+        } else {
+          notStartedTasks++;
+        }
+
+        if (t.status !== "COMPLETED" && resolveDependenciesInternal(project, t).isBlocked) {
+          blockedByDepsTasks++;
+        }
+
+        const subs = Array.isArray(t.subtasks) ? t.subtasks : [];
+        totalSubtasks += subs.length;
+        completedSubtasks += subs.filter((s) => s.completed).length;
+      }
+
+      const totalTasks = tasks.length;
+      return {
+        hasTasks: true,
+        totalTasks,
+        completedTasks,
+        inProgressTasks,
+        notStartedTasks,
+        legacyBlockedTasks,
+        blockedByDepsTasks,
+        totalHours: Math.round(totalHours * 10) / 10,
+        completedHours: Math.round(completedHours * 10) / 10,
+        remainingHours: Math.round(Math.max(0, totalHours - completedHours) * 10) / 10,
+        totalSubtasks,
+        completedSubtasks,
+        percentComplete: Math.round((completedTasks / totalTasks) * 100)
+      };
+    },
+
+    listAllTasks() {
+      const projects = this.listProjects();
+      const groups = [];
+      for (const p of projects) {
+        if (!p.taskPlan || !Array.isArray(p.taskPlan.tasks) || p.taskPlan.tasks.length === 0) continue;
+        const phaseMap = new Map();
+        (p.taskPlan.phases || []).forEach((ph) => phaseMap.set(ph.phaseId, ph));
+        groups.push({
+          project: p,
+          taskPlan: p.taskPlan,
+          phaseMap
+        });
+      }
+      return groups;
     },
 
     deleteProject(id) {
@@ -171,10 +883,97 @@
         studioName: String(nextSettings.studioName || DEFAULT_SETTINGS.studioName).trim(),
         weeklyCapacityHours: Math.max(1, Math.min(100, Number(nextSettings.weeklyCapacityHours) || DEFAULT_SETTINGS.weeklyCapacityHours)),
         currency: String(nextSettings.currency || DEFAULT_SETTINGS.currency),
-        workingDays: Array.isArray(nextSettings.workingDays) ? nextSettings.workingDays : DEFAULT_SETTINGS.workingDays
+        workingDays: Array.isArray(nextSettings.workingDays) ? nextSettings.workingDays : DEFAULT_SETTINGS.workingDays,
+        blockedDates:
+          nextSettings.blockedDates !== undefined
+            ? sanitizeBlockedDates(nextSettings.blockedDates)
+            : sanitizeBlockedDates(state.settings.blockedDates)
       });
       saveState(state);
       return state.settings;
+    },
+
+    buildScheduleRequestPayload(planningStartDate) {
+      const state = loadState();
+      const start =
+        planningStartDate && /^\d{4}-\d{2}-\d{2}$/.test(String(planningStartDate).trim())
+          ? String(planningStartDate).trim()
+          : new Date().toISOString().slice(0, 10);
+
+      const projectsPayload = sortNewestFirst(state.projects)
+        .filter((p) => p.taskPlan && Array.isArray(p.taskPlan.tasks) && p.taskPlan.tasks.length > 0)
+        .map((p) => {
+          ensureTaskPlan(p);
+          return {
+            projectId: p.id,
+            projectTitle: p.title,
+            projectStatus: p.status,
+            expectedDeadline: String(p.expectedDeadline || "").trim(),
+            tasks: p.taskPlan.tasks.map((t) => ({
+              taskId: t.taskId,
+              phaseId: t.phaseId,
+              title: t.title,
+              priority: t.priority,
+              estimatedHours: Number(t.estimatedHours) || 1,
+              status: t.status,
+              dependencies: Array.isArray(t.dependencies) ? [...t.dependencies] : []
+            }))
+          };
+        });
+
+      return {
+        planningStartDate: start,
+        weeklyCapacityHours: Number(state.settings.weeklyCapacityHours) || DEFAULT_SETTINGS.weeklyCapacityHours,
+        workingDays: Array.isArray(state.settings.workingDays) && state.settings.workingDays.length
+          ? [...state.settings.workingDays]
+          : [...DEFAULT_SETTINGS.workingDays],
+        blockedDates: sanitizeBlockedDates(state.settings.blockedDates),
+        projects: projectsPayload
+      };
+    },
+
+    getScheduleInputFingerprint(planningStartDate) {
+      const payload = this.buildScheduleRequestPayload(planningStartDate || "1970-01-01");
+      // Exclude planningStartDate when caller omits it so same-day staleness tracks availability/task/deadline edits cleanly.
+      if (!planningStartDate) {
+        delete payload.planningStartDate;
+      }
+      return fnv1aHash(JSON.stringify(payload));
+    },
+
+    saveScheduleResult(scheduleResponse, planningStartDate) {
+      if (!scheduleResponse || typeof scheduleResponse !== "object") {
+        throw new Error("Schedule response payload must be a valid object.");
+      }
+      const state = loadState();
+      state.scheduleSnapshot = {
+        response: deepClone(scheduleResponse),
+        inputFingerprint: this.getScheduleInputFingerprint(),
+        planningStartDate: String(scheduleResponse.planningStartDate || planningStartDate || ""),
+        savedAt: new Date().toISOString()
+      };
+      saveState(state);
+      return this.getScheduleResult();
+    },
+
+    getScheduleResult() {
+      const state = loadState();
+      const snap = state.scheduleSnapshot;
+      if (!snap || !snap.response) return null;
+      const currentFingerprint = this.getScheduleInputFingerprint();
+      const isStale = snap.inputFingerprint !== currentFingerprint;
+      return {
+        response: snap.response,
+        savedAt: snap.savedAt,
+        planningStartDate: snap.planningStartDate || snap.response.planningStartDate || "",
+        isStale
+      };
+    },
+
+    clearScheduleResult() {
+      const state = loadState();
+      state.scheduleSnapshot = null;
+      saveState(state);
     },
 
     seedDemoProjects() {
@@ -213,7 +1012,150 @@
           additionalContext: "Engineering uses React + Spring Boot; focus on mobile tablet usability for warehouse managers.",
           status: "In Progress",
           createdAt: iso(4),
-          updatedAt: iso(1)
+          updatedAt: iso(1),
+          analysis: {
+            projectSummary: "Design wireframes and a clickable prototype for a lightweight B2B wholesale buyer portal.",
+            requirements: [
+              {
+                title: "Buyer Self-Service Order & Invoice Actions",
+                category: "FEATURE",
+                description: "Wholesale buyers must be able to view order status, download invoices, and submit reorders without support intervention.",
+                status: "CONFIRMED",
+                evidenceQuote: "view order status, download invoices, and submit reorders",
+                evidenceVerified: true,
+                explanation: "Explicitly listed as the three core self-service capabilities."
+              },
+              {
+                title: "Wireframes and Clickable Prototype Deliverable",
+                category: "DELIVERABLE",
+                description: "Deliver wireframes and an interactive clickable prototype ahead of the engineering sprint.",
+                status: "CONFIRMED",
+                evidenceQuote: "wireframes and a clickable prototype",
+                evidenceVerified: true,
+                explanation: "Concrete UX deliverables required before engineering implementation."
+              }
+            ],
+            clarificationQuestions: [],
+            analysisNotes: "Core deliverables and buyer workflows are confirmed for UX scoping.",
+            analyzedAt: iso(3),
+            model: "gemini-4-hydrogen"
+          },
+          scopeReview: {
+            status: "APPROVED",
+            scopeVersion: 1,
+            clarificationNotes: "Confirmed warehouse tablet responsiveness as primary viewport before sprint handoff.",
+            invalidatedReason: "",
+            workingRequirements: [
+              {
+                requirementId: "REQ_1",
+                title: "Buyer Self-Service Order & Invoice Actions",
+                category: "FEATURE",
+                status: "CONFIRMED",
+                description: "Wholesale buyers must be able to view order status, download invoices, and submit reorders without support intervention.",
+                evidenceQuote: "view order status, download invoices, and submit reorders",
+                evidenceVerified: true,
+                explanation: "Explicitly listed as the three core self-service capabilities.",
+                clarificationAnswer: "",
+                source: "AI"
+              },
+              {
+                requirementId: "REQ_2",
+                title: "Wireframes and Clickable Prototype Deliverable",
+                category: "DELIVERABLE",
+                status: "CONFIRMED",
+                description: "Deliver wireframes and an interactive clickable prototype ahead of the engineering sprint.",
+                evidenceQuote: "wireframes and a clickable prototype",
+                evidenceVerified: true,
+                explanation: "Concrete UX deliverables required before engineering implementation.",
+                clarificationAnswer: "",
+                source: "AI"
+              }
+            ],
+            approvedSnapshot: null
+          },
+          taskPlan: {
+            planSummary: "Two-phase UX execution moving from wholesale buyer workflow mapping into tablet-ready wireframes and a clickable sprint prototype.",
+            phases: [
+              {
+                phaseId: "PHASE_1",
+                phaseName: "Discovery & Architecture",
+                description: "Information architecture and wholesale buyer workflow mapping."
+              },
+              {
+                phaseId: "PHASE_2",
+                phaseName: "Wireframes & Prototype",
+                description: "Low-fidelity wireframes and clickable engineering sprint handoff."
+              }
+            ],
+            tasks: [
+              {
+                taskId: "TASK_1",
+                phaseId: "PHASE_1",
+                title: "Map wholesale buyer order & reorder flows",
+                description: "Document buyer states for viewing order status, downloading PDF invoices, and submitting repeat orders.",
+                priority: "HIGH",
+                estimatedHours: 4,
+                aiSuggestedHours: 4,
+                dependencies: [],
+                relatedRequirementIds: ["REQ_1"],
+                acceptanceCriteria: [
+                  "User flow covers status lookup, invoice retrieval, and reorder submission.",
+                  "Edge cases for partial shipments are documented."
+                ],
+                subtasks: [
+                  { subtaskId: "SUB_1", title: "Audit current PDF invoice email format", completed: true },
+                  { subtaskId: "SUB_2", title: "Sketch reorder & status screen states", completed: false }
+                ],
+                status: "IN_PROGRESS",
+                updatedAt: iso(1)
+              },
+              {
+                taskId: "TASK_2",
+                phaseId: "PHASE_2",
+                title: "Design tablet-friendly portal wireframes",
+                description: "Create low-fidelity wireframes for order tracking, invoice downloads, and reorder actions sized for warehouse tablets.",
+                priority: "HIGH",
+                estimatedHours: 6,
+                aiSuggestedHours: 6,
+                dependencies: ["TASK_1"],
+                relatedRequirementIds: ["REQ_1", "REQ_2"],
+                acceptanceCriteria: [
+                  "All three buyer actions fit cleanly on tablet viewports.",
+                  "Navigation supports quick repeat ordering."
+                ],
+                subtasks: [
+                  { subtaskId: "SUB_1", title: "Draft order status & invoice list view", completed: false },
+                  { subtaskId: "SUB_2", title: "Draft one-click reorder confirmation drawer", completed: false }
+                ],
+                status: "NOT_STARTED",
+                updatedAt: iso(1)
+              },
+              {
+                taskId: "TASK_3",
+                phaseId: "PHASE_2",
+                title: "Build clickable prototype for engineering sprint",
+                description: "Connect approved wireframes into an interactive click-through prototype ready for React + Spring Boot sprint handoff.",
+                priority: "MEDIUM",
+                estimatedHours: 5,
+                aiSuggestedHours: 5,
+                dependencies: ["TASK_2"],
+                relatedRequirementIds: ["REQ_2"],
+                acceptanceCriteria: [
+                  "Buyers can navigate from order status to invoice download and reorder.",
+                  "Interactive hotspots match sprint handoff notes."
+                ],
+                subtasks: [],
+                status: "NOT_STARTED",
+                updatedAt: iso(1)
+              }
+            ],
+            planningNotes: ["Focus tablet layout density on warehouse manager workflows."],
+            scopeVersion: 1,
+            model: "gemini-4-hydrogen",
+            generatedAt: iso(2),
+            estimatesAreSuggestions: true,
+            outdated: false
+          }
         },
         {
           id: "BR-2026-0003-R7L",
@@ -242,6 +1184,19 @@
           updatedAt: iso(3)
         }
       ];
+
+      const demo2 = demos[1];
+      demo2.scopeReview.approvedSnapshot = {
+        scopeVersion: 1,
+        approvedAt: iso(2.5),
+        approvedBy: state.settings?.studioName || DEFAULT_SETTINGS.studioName,
+        approvalRole: "FREELANCER_INTERNAL",
+        unresolvedCount: 0,
+        acknowledgedUnresolved: false,
+        clarificationNotes: demo2.scopeReview.clarificationNotes,
+        requirements: deepClone(demo2.scopeReview.workingRequirements),
+        digest: computeScopeDigest(demo2, demo2.scopeReview)
+      };
 
       state.projects = demos;
       state.seq = 4;

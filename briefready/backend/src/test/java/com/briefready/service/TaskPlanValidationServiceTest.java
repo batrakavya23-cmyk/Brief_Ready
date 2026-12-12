@@ -211,4 +211,41 @@ class TaskPlanValidationServiceTest {
         String badPriority = badHours.replace("\"estimatedHours\": 0", "\"estimatedHours\": 4").replace("\"HIGH\"", "\"URGENT\"");
         assertThrows(InvalidModelOutputException.class, () -> service.parseAndValidate(badPriority, sampleApprovedRequirements()));
     }
+
+    @Test
+    void validatesOptionalSubtasksAndRejectsInvalidSubtasks() {
+        String withSubtasks = """
+                {
+                  "planSummary": "Summary",
+                  "phases": [{ "phaseId": "PHASE_1", "phaseName": "Setup", "description": "Init" }],
+                  "tasks": [{
+                    "taskId": "TASK_1",
+                    "phaseId": "PHASE_1",
+                    "title": "Build pages",
+                    "description": "Implement core pages.",
+                    "priority": "HIGH",
+                    "estimatedHours": 4,
+                    "dependencies": [],
+                    "relatedRequirementIds": ["REQ_1"],
+                    "acceptanceCriteria": ["Pages render cleanly."],
+                    "subtasks": [
+                      { "subtaskId": "SUB_1", "title": "Draft header layout" },
+                      { "subtaskId": "SUB_2", "title": "Build footer links" }
+                    ]
+                  }],
+                  "planningNotes": []
+                }
+                """;
+
+        TaskPlanResponse res = service.parseAndValidate(withSubtasks, sampleApprovedRequirements());
+        assertEquals(2, res.getTasks().get(0).getSubtasks().size());
+        assertEquals("SUB_1", res.getTasks().get(0).getSubtasks().get(0).getSubtaskId());
+        assertEquals("Draft header layout", res.getTasks().get(0).getSubtasks().get(0).getTitle());
+
+        String dupSubtask = withSubtasks.replace("\"SUB_2\"", "\"SUB_1\"");
+        assertThrows(InvalidModelOutputException.class, () -> service.parseAndValidate(dupSubtask, sampleApprovedRequirements()));
+
+        String blankSubtask = withSubtasks.replace("\"Build footer links\"", "\"   \"");
+        assertThrows(InvalidModelOutputException.class, () -> service.parseAndValidate(blankSubtask, sampleApprovedRequirements()));
+    }
 }

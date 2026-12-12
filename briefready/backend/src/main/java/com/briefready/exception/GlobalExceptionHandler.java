@@ -86,6 +86,13 @@ public class GlobalExceptionHandler {
         return build(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
     }
 
+    @ExceptionHandler(ScheduleValidationException.class)
+    public ResponseEntity<Map<String, Object>> handleScheduleValidation(ScheduleValidationException ex,
+                                                                        HttpServletRequest request) {
+        log.warn("Schedule request validation failed: {}", ex.getMessage());
+        return build(HttpStatus.BAD_REQUEST, "INVALID_SCHEDULE_INPUT", ex.getMessage(), request);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleUnexpected(Exception ex,
                                                                 HttpServletRequest request) {
